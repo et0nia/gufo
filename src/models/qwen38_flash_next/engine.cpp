@@ -170,6 +170,9 @@ std::shared_ptr<Model> Model::Load(
   if (!m->device_) {
     return nullptr;
   }
+  if (!options.loop_adapter_path.empty() &&
+      !m->device_->EnableLoop(options.loop_adapter_path, error_msg))
+    return nullptr;
   if (m->mtp_weights_ && m->device_->output().format_state != nullptr) {
     // Draft tables copy head rows, which only a GGUF matrix addresses.
     ext::qwen::flash_next::Tensor head;
@@ -352,7 +355,11 @@ std::string Model::DraftIdentity() const {
 }
 
 const Config& Model::config() const noexcept {
-  return weights_->config;
+  return device_->config();
+}
+
+std::string Model::LoopIdentity() const {
+  return device_->loop() ? device_->loop()->identity : std::string{};
 }
 
 std::size_t Model::ResidentBytes() const noexcept {

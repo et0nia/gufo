@@ -1205,6 +1205,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     if (ngram)
       ngram->ReserveGather(T * c.ple_heads);
   }
+  if (model.loop()) {
+    e->loop_work_ = Alloc<float>(a, LoopAdapter::kWorkFloats, error_msg);
+    if (!e->loop_work_)
+      return nullptr;
+  }
   s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg);
   s.routed_bounds = Alloc<std::int32_t>(a, c.num_experts + 1, error_msg);
   s.routed_cursors = Alloc<std::int32_t>(a, c.num_experts, error_msg);
@@ -1451,6 +1456,10 @@ bool Executor::CarveRowScratch(
   s.x_half = bytes(T * model.max_half_cols() * sizeof(std::uint16_t));
   s.x_q8t = bytes(Q8TiledBytes(T, model.max_q8_cols()));
   s.res = f32(T * hc_dim);
+  if (model.loop()) {
+    s.loop_anchor = f32(T * hc_dim);
+    s.loop_prev = f32(T * hc_dim);
+  }
   s.xn = f32(T * hc_dim);
   s.xn_half = static_cast<__half*>(bytes(T * hc_dim * sizeof(__half)));
   s.xn_q8t = bytes(Q8TiledBytes(T, hc_dim));
@@ -3264,8 +3273,9 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   if (!l.ssm_in.empty()) {
     // Wide prefill convolves QKV in the projection's LDS tile. The raw
     // boundary rows remain available for the rolling history update.
-    if (!projections_ready && !speculative && WidePrefill(n_tokens) &&
-        n_tokens <= options_.max_batch && DenseF16Route(l.ssm_in, n_tokens)) {
+    if (!l.loop && !projections_ready && !speculative &&
+        WidePrefill(n_tokens) && n_tokens <= options_.max_batch &&
+        DenseF16Route(l.ssm_in, n_tokens)) {
       PrepareHalfInput(x, n_tokens, l.ssm_in.cols);
       // The Z rows feed only the output norm: the side stream computes them
       // beside the convolution boundary, the alpha/beta GEMM and the
@@ -3325,7 +3335,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   GdnAlphaBeta alpha_beta;
   if (!projections_ready) {
     const auto& w = l.ssm_alpha_beta;
-    if (w.format_state == nullptr && !MatrixRows(n_tokens) &&
+    if (!l.loop && w.format_state == nullptr && !MatrixRows(n_tokens) &&
         w.rows == 2 * c.ssm_num_v_heads &&
         (w.type == GgmlType::kF32 || w.type == GgmlType::kF16 ||
          w.type == GgmlType::kBF16)) {
@@ -3334,10 +3344,12 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       return false;
     }
   }
+  if (l.loop && !projections_ready && !AddLoopInputs(l, x, n_tokens, error_msg))
+    return false;
   // Keep the same activation precision across prefill chunk boundaries.
   // The F16 epilogue reuses the F32 output allocation. Switching this
   // projection to Q8 for a short tail changes every subsequent layer.
-  const bool tiled = MatrixRows(n_tokens) &&
+  const bool tiled = !l.loop && MatrixRows(n_tokens) &&
                      l.ssm_out.type == GgmlType::kQ8_0 &&
                      n_tokens <= options_.max_batch;
   const bool half_output =
@@ -3350,8 +3362,8 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       half_output && n_tokens >= 1024 ? l.ssm_out.cols + 32 : 0;
   // A decode batch's output projection reads the epilogue's Q8_1 rows.
   const std::uint32_t value_dim = c.SsmValueDim();
-  const bool out_q8_1 = project_output && !tiled && !MatrixRows(n_tokens) &&
-                        c.ssm_head_dim == 128 &&
+  const bool out_q8_1 = !l.loop && project_output && !tiled &&
+                        !MatrixRows(n_tokens) && c.ssm_head_dim == 128 &&
                         l.ssm_out.type == GgmlType::kQ8_0 &&
                         l.ssm_out.cols == value_dim && UnpaddedQ8(value_dim);
   if (!GatedDeltaNet(qkv, qkv_stride, z, z_stride, s_.alpha_beta,
@@ -3396,7 +3408,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
                  Q8Input{s_.gdn_out, s_.gdn_q8_1, n_tokens, value_dim}, out,
                  error_msg);
   }
-  return Dense(l.ssm_out, s_.gdn_out, out, n_tokens, error_msg);
+  return LoopDenseOutput(l, s_.gdn_out, out, n_tokens, error_msg);
 }
 
 bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
@@ -3437,7 +3449,7 @@ bool Executor::DefaultAttention(
   bool prepared = false;
   if (!l.attn_qkv.empty()) {
     const bool fused_projection =
-        !projections_ready && WidePrefill(n_tokens) &&
+        !l.loop && !projections_ready && WidePrefill(n_tokens) &&
         n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
         l.attn_qkv.rows == 13312 && l.attn_qkv.cols == 2560 &&
         c.num_heads == 24 && c.num_kv_heads == 2 && c.head_dim == 256 &&
@@ -3458,6 +3470,9 @@ bool Executor::DefaultAttention(
           !Dense(l.attn_qkv, x, s_.qg, n_tokens, error_msg)) {
         return false;
       }
+      if (l.loop && !projections_ready &&
+          !AddLoopInputs(l, x, n_tokens, error_msg))
+        return false;
       prepared = PrepareAttention(
           s_.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
           s_.q, s_.attn_gate, s.k_cache, s.v_cache, n_tokens, c.num_heads,
@@ -3478,6 +3493,9 @@ bool Executor::DefaultAttention(
         {ToTensor(l.attn_v), s_.v}};
     if (!StageGroup(jobs, {x, n_tokens, 1, nullptr}, n_tokens, error_msg))
       return false;
+    if (l.loop && !projections_ready &&
+        !AddLoopInputs(l, x, n_tokens, error_msg))
+      return false;
     UnpackQGate(s_.qg, 2 * c.AttentionQDim(), s_.q, s_.attn_gate, nullptr,
                 nullptr, n_tokens, c.num_heads, c.head_dim, 0, stream_);
   } else {
@@ -3489,6 +3507,9 @@ bool Executor::DefaultAttention(
          !Dense(l.attn_v, xq, s_.v, error_msg))) {
       return false;
     }
+    if (l.loop && !projections_ready &&
+        !AddLoopInputs(l, x, n_tokens, error_msg))
+      return false;
     UnpackQGate(s_.qg, 2 * c.AttentionQDim(), s_.q, s_.attn_gate, nullptr,
                 nullptr, n_tokens, c.num_heads, c.head_dim, 0, stream_);
   }
@@ -3662,11 +3683,11 @@ bool Executor::DefaultAttention(
       first = std::max(first, end);
     }
     return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+           LoopDenseOutput(l, s_.ctx, out, n_tokens, error_msg);
   }
   if (MatrixRows(n_tokens) && attend(0, n_tokens, last_only)) {
     return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+           LoopDenseOutput(l, s_.ctx, out, n_tokens, error_msg);
   }
   // Narrow batches split each row's key tiles over kAttnSplits blocks so a
   // decode step at depth fills the device.
@@ -3681,14 +3702,47 @@ bool Executor::DefaultAttention(
   const std::uint32_t q_dim = c.AttentionQDim();
   const std::size_t ctx_count = static_cast<std::size_t>(n_tokens) * q_dim;
   // A decode batch's output projection reads the gate's Q8_1 rows.
-  if (project_output && split && l.attn_out.type == GgmlType::kQ8_0 &&
-      l.attn_out.cols == q_dim && UnpaddedQ8(q_dim) &&
+  if (!l.loop && project_output && split &&
+      l.attn_out.type == GgmlType::kQ8_0 && l.attn_out.cols == q_dim &&
+      UnpaddedQ8(q_dim) &&
       SigmoidMulQ8_1(s_.ctx, s_.attn_gate, ctx_count, s_.ctx_q8_1, stream_)) {
     return Dense(l.attn_out, Q8Input{s_.ctx, s_.ctx_q8_1, n_tokens, q_dim}, out,
                  error_msg);
   }
   SigmoidMul(s_.ctx, s_.attn_gate, ctx_count, stream_);
-  return !project_output || Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+  return !project_output ||
+         LoopDenseOutput(l, s_.ctx, out, n_tokens, error_msg);
+}
+
+bool Executor::AddLoopInputs(const DeviceLayer& l, const float* x,
+                             unsigned rows, std::string* error) const {
+  const auto add = [&](const LoopPair& p, float* out, unsigned stride) {
+    return LoopAdd(p, x, out, rows, stride, loop_work_, blas_, error);
+  };
+  const auto& a = *l.loop;
+  if (l.linear) {
+    const bool stacked = !l.ssm_in.empty();
+    return add(a.qkv, stacked ? s_.qkvz : s_.qkv,
+               stacked ? l.ssm_in.rows : a.qkv.out) &&
+           add(a.z, stacked ? s_.qkvz + a.qkv.out : s_.z,
+               stacked ? l.ssm_in.rows : a.z.out) &&
+           add(a.alpha, s_.alpha_beta, l.ssm_alpha_beta.rows) &&
+           add(a.beta, s_.alpha_beta + a.alpha.out, l.ssm_alpha_beta.rows);
+  }
+  if (l.attn_qkv.empty())
+    return add(a.q, s_.qg, a.q.out) && add(a.k, s_.k, a.k.out) &&
+           add(a.v, s_.v, a.v.out);
+  const auto pitch = l.attn_qkv.rows;
+  return add(a.q, s_.qg, pitch) && add(a.k, s_.qg + a.q.out, pitch) &&
+         add(a.v, s_.qg + a.q.out + a.k.out, pitch);
+}
+
+bool Executor::LoopDenseOutput(const DeviceLayer& l, const float* x, float* out,
+                               unsigned rows, std::string* error) const {
+  const auto& w = l.linear ? l.ssm_out : l.attn_out;
+  return Dense(w, x, out, rows, error) &&
+         (!l.loop || LoopAdd(l.linear ? l.loop->linear_out : l.loop->attn_out,
+                             x, out, rows, w.rows, loop_work_, blas_, error));
 }
 
 bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
@@ -3699,7 +3753,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // Router logits and the shared-expert gate come out of one GEMM.
   // A decode pass projects and selects in one launch (see RouterFusedKernel).
   const bool fused =
-      l.router.format_state == nullptr && !MatrixRows(n_tokens) &&
+      !l.loop && l.router.format_state == nullptr && !MatrixRows(n_tokens) &&
       l.router.rows == c.num_experts + 1 &&
       (l.router.type == GgmlType::kF32 || l.router.type == GgmlType::kF16 ||
        l.router.type == GgmlType::kBF16) &&
@@ -3710,6 +3764,9 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
       return false;
     }
+    if (l.loop && !LoopAdd(l.loop->router, x, s_.router, n_tokens,
+                           c.num_experts + 1, loop_work_, blas_, error_msg))
+      return false;
     RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
                c.num_experts, used, stream_);
   }
@@ -3727,7 +3784,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     }
   }
   // Only the Q8_0 shared expert overlaps (see DefaultMoeFfn).
-  const bool overlap = (ExpertMatrixRows(n_tokens) ||
+  const bool overlap = !l.loop &&
+                       (ExpertMatrixRows(n_tokens) ||
                         (decode_overlap_ && n_tokens <= kVecBatch)) &&
                        !last_only && l.shexp_gate.type == GgmlType::kQ8_0 &&
                        l.shexp_up.type == GgmlType::kQ8_0 &&
@@ -3760,6 +3818,20 @@ bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
                                 std::uint32_t n_tokens,
                                 std::string* error_msg) const {
   shexp_half_ready_ = false;
+  if (l.loop) {
+    const auto project = [&](const DeviceTensor& w, const LoopPair& p,
+                             const float* in, float* y) {
+      return Dense(w, in, y, n_tokens, error_msg) &&
+             LoopAdd(p, in, y, n_tokens, p.out, loop_work_, blas_, error_msg);
+    };
+    if (!project(l.shexp_gate, l.loop->shared_gate, x, s_.shexp_up) ||
+        !project(l.shexp_up, l.loop->shared_up, x, s_.shexp_gate))
+      return false;
+    Swiglu(s_.shexp_up, s_.shexp_gate,
+           std::size_t(n_tokens) * l.shexp_gate.rows, stream_);
+    return project(l.shexp_down, l.loop->shared_down, s_.shexp_up,
+                   s_.shexp_out);
+  }
   if (!GatedDense(l.shexp_up, l.shexp_gate, x, s_.shexp_up, n_tokens,
                   &l.shexp_down, error_msg)) {
     return false;
@@ -4596,6 +4668,10 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
       {s_.res, kParked * c.HcDim() * sizeof(float)},
       {s_.inject,
        kParked * c.hc_count * HcInjectParts(c.hidden_size) * sizeof(float)}};
+  if (model_->loop()) {
+    parked.push_back({s_.loop_anchor, kParked * c.HcDim() * sizeof(float)});
+    parked.push_back({s_.loop_prev, kParked * c.HcDim() * sizeof(float)});
+  }
   if (xn_half) {
     parked.push_back({s_.xn_half, kParked * c.HcDim() * sizeof(__half)});
     parked.push_back({s_.xn_q8t, Q8TiledBytes(kParked, c.HcDim())});
@@ -4611,7 +4687,8 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
         kParked * (c.HcDim() * (sizeof(float) + sizeof(__half)) +
                    c.hc_count * HcInjectParts(c.hidden_size) * sizeof(float) +
                    c.hidden_size * sizeof(float) + c.hc_count * sizeof(float)) +
-        Q8TiledBytes(kParked, c.HcDim());
+        Q8TiledBytes(kParked, c.HcDim()) +
+        (model_->loop() ? 2 * kParked * c.HcDim() * sizeof(float) : 0);
     if (!Check(hipMalloc(&hook_park_, most), "layer hook park", error_msg))
       return false;
   }
@@ -4718,16 +4795,23 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         !PromptLayer(il, n, &view, error_msg))
       return false;
     const DeviceLayer& l = *view;
+    if (const auto* loop = model_->loop();
+        loop && LoopAdapter::ReadsResidual(il)) {
+      if (!loop->Before(il, s_.res, s_.loop_anchor, s_.loop_prev, n, loop_work_,
+                        blas_, stream_, error_msg))
+        return false;
+      normed = false;
+    }
     if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, speculative, error_msg,
                                  embeddings_ready, checkpoints)) {
       return false;
     }
     // Both stacked SSM projections consume the same F16 input. Avoid writing
     // unused F32/Q8 copies when the wide mixer can supply that input directly.
-    const bool half_only = WidePrefill(n) && n <= options_.max_batch &&
-                           l.linear && DenseF16Route(l.ssm_in, n) &&
-                           l.ssm_alpha_beta.type == GgmlType::kF16 &&
-                           l.ssm_alpha_beta.cols == l.ssm_in.cols;
+    const bool half_only =
+        !l.loop && WidePrefill(n) && n <= options_.max_batch && l.linear &&
+        DenseF16Route(l.ssm_in, n) && l.ssm_alpha_beta.type == GgmlType::kF16 &&
+        l.ssm_alpha_beta.cols == l.ssm_in.cols;
     mix_next_ = l.linear ? &l.ssm_in : &l.attn_qkv;
     const bool mixed_ok = HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject,
                                 n, error_msg, half_only);
@@ -4761,8 +4845,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
 
     const float* next_norm =
         il + 1 < c.num_layers
-            ? (c.IsPleLayer(il + 1) ? nullptr
-                                    : layers[il + 1].hc_attn.norm.f32())
+            ? (c.IsPleLayer(il + 1) ||
+                       (model_->loop() && LoopAdapter::ReadsResidual(il + 1))
+                   ? nullptr
+                   : layers[il + 1].hc_attn.norm.f32())
             : nullptr;
     const float* next_inject =
         next_norm != nullptr ? InjectWeights(layers[il + 1].hc_attn) : nullptr;
@@ -4779,7 +4865,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
           stages_->MoeDefersEpilogue(StageCtx(&l, rows, error_msg));
       // The wide FFN reads the mix only through its F16 rows (router, routed
       // experts) and tiled Q8 rows (shared expert).
-      const bool no_f32 = prefill_phase && defer_residual_ &&
+      const bool no_f32 = !l.loop && prefill_phase && defer_residual_ &&
                           rows <= options_.max_batch &&
                           l.router.type == GgmlType::kF16 &&
                           l.shexp_gate.type == GgmlType::kQ8_0 &&

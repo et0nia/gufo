@@ -7,12 +7,16 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "qfn_mmq.h"
+#include "src/core/platform/mapped_file.hpp"
+#include "src/core/safetensors.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/loop_adapter.hpp"
 
 namespace q = gufo::models::qwen38_flash_next::rocm;
 namespace {
@@ -570,6 +574,139 @@ void CheckFusedDecodeMixer(std::uint32_t tokens, bool with_inject,
             << (with_moe ? " and the MoE epilogue" : "") << "\n";
 }
 
+void CheckLoopAdapter(const std::string& path) {
+  constexpr int width = kHidden * kStreams;
+  auto file = gufo::platform::ReadOnlyMappedFile::Open(path);
+  if (!file.valid())
+    throw std::runtime_error("cannot read test checkpoint");
+  auto header = gufo::safetensors::Parse(
+      std::as_bytes(std::span(file.data(), file.size())));
+  std::map<std::string, std::vector<float>> weights;
+  for (const auto& t : header.tensors) {
+    if (t.dtype != gufo::safetensors::Dtype::kF32)
+      continue;
+    auto& values = weights[t.name];
+    values.resize((t.end - t.begin) / sizeof(float));
+    std::memcpy(values.data(), file.data() + header.payload_offset + t.begin,
+                t.end - t.begin);
+  }
+  const auto weight = [&](const std::string& name) {
+    return weights.at(name).data();
+  };
+  const auto matvec = [](const float* matrix, const std::vector<float>& x,
+                         int out) {
+    std::vector<float> result(out);
+    for (int i = 0; i < out; ++i) {
+      double sum = 0;
+      for (std::size_t j = 0; j < x.size(); ++j)
+        sum += double(matrix[i * x.size() + j]) * x[j];
+      result[i] = static_cast<float>(sum);
+    }
+    return result;
+  };
+  const auto check = [](const auto& expect, const auto& got) {
+    float scale = 0, error = 0;
+    for (std::size_t i = 0; i < expect.size(); ++i) {
+      if (!std::isfinite(got[i]))
+        throw std::runtime_error("nonfinite loop output");
+      scale = std::max(scale, std::abs(expect[i]));
+      error = std::max(error, std::abs(expect[i] - got[i]));
+    }
+    if (!(scale > 1e-8F && error <= 5e-5F * scale + 1e-9F))
+      throw std::runtime_error("loop FP32 reference mismatch: " +
+                               std::to_string(error));
+  };
+  auto anchor = MakeValues(width, 523, 0.7F);
+  auto prev = MakeValues(width, 752, 0.3F);
+  const auto rms = [](const auto& x, int group) {
+    double sum = 0;
+    for (unsigned j = 0; j < kHidden; ++j) {
+      const float v = x[group * kHidden + j];
+      sum += double(v) * v;
+    }
+    return static_cast<float>(std::sqrt(sum / kHidden + 1e-6));
+  };
+  std::vector<float> cat(2 * width), msg(width), expected(width);
+  const std::string entry = "workspace_entry.";
+  const std::string mixer = "core_steps.0.mixer.";
+  for (unsigned g = 0; g < kStreams; ++g) {
+    const float ra = rms(anchor, g), rp = rms(prev, g);
+    for (unsigned i = g * kHidden; i < (g + 1) * kHidden; ++i) {
+      cat[i] = prev[i] / rp * weight(entry + "norm_s.weight")[i];
+      cat[width + i] = anchor[i] / ra * weight(entry + "norm_a.weight")[i];
+      msg[i] = prev[i] / rp * weight(mixer + "norm.weight")[i];
+      const float gs = weight(entry + "g_state_base")[i] +
+                       weight(entry + "g_state_pass")[i] +
+                       weight(entry + "g_state_rem")[i];
+      expected[i] = anchor[i] + std::tanh(gs) * (cat[i] * ra - anchor[i]);
+    }
+  }
+  const auto we = matvec(weight(entry + "entry_b"),
+                         matvec(weight(entry + "entry_a"), cat, 128), width);
+  const auto mixed = matvec(weight(mixer + "mix_b"),
+                            matvec(weight(mixer + "mix_a"), msg, 128), width);
+  for (int i = 0; i < width; ++i) {
+    expected[i] += we[i] * (weight(entry + "g_mix_base")[i] +
+                            weight(entry + "g_mix_pass")[i] +
+                            weight(entry + "g_mix_rem")[i]);
+    const float dk = weight(mixer + "delta_kappa")[i] +
+                     weight(mixer + "dkappa_pass")[i] +
+                     weight(mixer + "dkappa_rem")[i];
+    const float g = weight(mixer + "gamma")[i] +
+                    weight(mixer + "gamma_pass")[i] +
+                    weight(mixer + "gamma_rem")[i];
+    expected[i] += expected[i] * dk + mixed[i] * g;
+  }
+  auto adapter = q::LoopAdapter::Load(path);
+  HipBuffer<float> res(width), saved(width), last(width),
+      scratch(q::LoopAdapter::kWorkFloats);
+  hipblasHandle_t blas{};
+  if (hipblasCreate(&blas) != HIPBLAS_STATUS_SUCCESS)
+    throw std::runtime_error("hipBLAS init");
+  struct Release {
+    hipblasHandle_t h;
+    ~Release() { hipblasDestroy(h); }
+  } release{blas};
+  std::string error;
+  Upload(&res, anchor);
+  if (!adapter->Before(16, res.get(), saved.get(), last.get(), 1, scratch.get(),
+                       blas, nullptr, &error))
+    throw std::runtime_error(error);
+  Upload(&res, prev);
+  if (!adapter->Before(32, res.get(), saved.get(), last.get(), 1, scratch.get(),
+                       blas, nullptr, &error))
+    throw std::runtime_error(error);
+  check(expected, Download(&res, width));
+
+  // Compare a corrected GDN projection in HF head order, including the
+  // pass-conditioned rank gate, and a coda projection without that gate.
+  std::vector<float> x(anchor.begin(), anchor.begin() + kHidden);
+  HipBuffer<float> input(kHidden), result(48);
+  Upload(&input, x);
+  for (const int index : {0, 16}) {
+    const std::string p = index == 0
+                              ? "core_steps.0.layer.linear_attn.in_proj_a."
+                              : "coda.0.linear_attn.in_proj_a.";
+    auto low = matvec(weight(p + "lora_a"), x, 16);
+    for (int i = 0; i < 16; ++i)
+      low[i] *= 2 * (index == 0 ? 1 + weight(p + "pass_delta")[i] +
+                                      weight(p + "rem_delta")[i]
+                                : 1);
+    auto hf = matvec(weight(p + "lora_b"), low, 48);
+    std::vector<float> ordered;
+    for (int v = 0; v < 3; ++v)
+      for (int k = 0; k < 16; ++k)
+        ordered.push_back(hf[k * 3 + v]);
+    CheckHip(hipMemset(result.get(), 0, result.bytes()), "clear loop result");
+    if (!q::LoopAdd(adapter->layers[index].alpha, input.get(), result.get(), 1,
+                    48, scratch.get(), blas, &error))
+      throw std::runtime_error(error);
+    check(ordered, Download(&result, 48));
+  }
+  std::cout << "T=2 workspace, mixer, core and coda LoRA match independent "
+               "FP32 reference\n";
+}
+
 }  // namespace
 
 void CheckBatchedReadyQ8(std::uint32_t rows, bool inject, float scale) {
@@ -626,8 +763,12 @@ void CheckBatchedReadyQ8(std::uint32_t rows, bool inject, float scale) {
   exact(ref_q8, out_q8, q8_bytes, true);
 }
 
-int main() {
+int main(int argc, char** argv) {
   try {
+    if (argc == 3 && std::string_view(argv[1]) == "--loop-adapter") {
+      CheckLoopAdapter(argv[2]);
+      return 0;
+    }
     for (std::uint32_t n = 1; n <= 8; ++n) {
       CheckFusedDecodeMixer(n, true);
     }

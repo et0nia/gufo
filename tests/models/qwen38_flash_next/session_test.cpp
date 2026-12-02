@@ -2086,7 +2086,57 @@ void CheckPreallocatedStateClaim(const std::shared_ptr<qfn::Model>& model) {
   }
 }
 
+void CheckLoopedMtp(const std::shared_ptr<qfn::Model>& model) {
+  std::string error;
+  Require(model->config().num_layers == 64 && !model->LoopIdentity().empty(),
+          "T=2 model did not load");
+  constexpr auto ar_mode = gufo::core::SessionMode::kAutoregressive;
+  constexpr auto mtp_mode = gufo::core::SessionMode::kSpeculative;
+  const auto prefix = model->Tokenize(
+      "Explain how a database recovers an interrupted transaction, with a "
+      "short numerical example.");
+  auto ar = model->CreateSession(ar_mode, 256, &error);
+  auto mtp = model->CreateSession(mtp_mode, 256, &error);
+  Require(ar && mtp, error);
+  Require(ar->Sync(prefix, &error) && mtp->Sync(prefix, &error), error);
+  const sampling::SamplingConfig config{.temperature = 0.0F};
+  const std::vector<sampling::TokenId> history(prefix.begin(), prefix.end());
+  sampling::SamplerState sa(config, history), sm(config, history);
+  unsigned seen = 0;
+  std::uint64_t rejected = 0;
+  for (unsigned goal : {24u, 48u}) {
+    while (seen < goal) {
+      qfn::Session::DecodeResult block;
+      Require(mtp->DecodeStep(goal - seen, sm, &block, &error, false), error);
+      Require(!block.tokens.empty(), "empty MTP verification step");
+      for (const auto token : block.tokens) {
+        qfn::Session::DecodeResult one;
+        Require(ar->DecodeStep(1, sa, &one, &error, false), error);
+        Require(one.tokens.size() == 1 && one.tokens[0] == token,
+                "T=2 MTP diverged from greedy target at token " +
+                    std::to_string(seen));
+        ++seen;
+      }
+    }
+    const auto stats = mtp->Statistics();
+    rejected += stats.drafted - stats.accepted;
+    if (goal == 24) {
+      const auto snap = mtp->SaveSnapshot(&error);
+      Require(snap != nullptr, error);
+      auto bytes = snap->bytes();
+      mtp.reset();
+      mtp = model->CreateSession(mtp_mode, 256, &error);
+      Require(mtp && mtp->RestoreSnapshot(bytes, &error), error);
+    }
+  }
+  Require(rejected > 0, "MTP did not reject any candidates in the replay");
+  std::cout << "T=2 greedy AR/MTP matched " << seen << " tokens with "
+            << rejected << " rejected drafts and serialized snapshot restore\n";
+}
+
 int main(int argc, char** argv) {
+  const bool loop_only =
+      argc == 7 && std::string_view(argv[5]) == "--loop-adapter";
   const bool logprobs_only =
       argc == 6 && std::string_view(argv[5]) == "--logprobs-only";
   const bool lookup_only =
@@ -2105,14 +2155,14 @@ int main(int argc, char** argv) {
   const bool eos_only = argc == 6 && std::string_view(argv[5]) == "--eos-only";
   if ((argc != 5 && !batch_only && !prefill_only && !sampling_only &&
        !cache_only && !eos_only && !execution_only && !lookup_only &&
-       !logprobs_only) ||
+       !logprobs_only && !loop_only) ||
       std::string_view(argv[1]) != "--model" ||
       std::string_view(argv[3]) != "--mtp-model") {
     std::cerr
         << "Usage: session_test --model FIRST.gguf --mtp-model MTP.gguf "
            "[--batch-only | --prefill-only | --sampling-only | "
            "--cache-only | --eos-only | --lookup-only | --logprobs-only | "
-           "--execution-only TOKENS]\n";
+           "--execution-only TOKENS | --loop-adapter PATH]\n";
     return 77;
   }
   if (execution_only) {
@@ -2129,12 +2179,19 @@ int main(int argc, char** argv) {
     std::string error;
     auto model = qfn::Model::Load(
         argv[2],
-        {.max_context = execution_only ? execution_tokens + 16 : 6145,
+        {.max_context = loop_only        ? 256u
+                        : execution_only ? execution_tokens + 16
+                                         : 6145u,
          .mtp_model_path = argv[4],
          .max_draft_tokens = 7,
-         .decode_concurrency = 8},
+         .decode_concurrency = loop_only ? 1u : 8u,
+         .loop_adapter_path = loop_only ? argv[6] : ""},
         &error);
     Require(model != nullptr, error);
+    if (loop_only) {
+      CheckLoopedMtp(model);
+      return 0;
+    }
     CheckPreallocatedStateClaim(model);
     if (logprobs_only) {
       CheckLogprobs(model);

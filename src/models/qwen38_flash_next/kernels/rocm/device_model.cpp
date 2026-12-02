@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdio>
 #include <cstring>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
@@ -780,6 +781,39 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     m->bytes_ -= c.source_bytes + kTailMargin;
   }
   return m;
+}
+
+bool DeviceModel::EnableLoop(const std::string& path, std::string* error) {
+  if (layers_.size() != 48 || config_.hc_count != 4 ||
+      config_.hidden_size != 2560 || config_.full_attention_interval != 4 ||
+      config_.ssm_num_k_heads != 16 || config_.ssm_num_v_heads != 48 ||
+      config_.ssm_head_dim != 128 || config_.AttentionQDim() != 6144 ||
+      config_.AttentionKvDim() != 512 || config_.num_experts != 512 ||
+      config_.shared_expert_ff != 640 || config_.ple_layer >= 16) {
+    if (error)
+      *error = "incompatible Flash-Next model geometry for loop adapter";
+    return false;
+  }
+  try {
+    loop_ = LoopAdapter::Load(path);
+    // Only descriptors are copied. Sessions index their states by visit.
+    const std::vector<DeviceLayer> core(layers_.begin() + 16,
+                                        layers_.begin() + 32);
+    layers_.insert(layers_.begin() + 32, core.begin(), core.end());
+    for (unsigned i = 0; i < loop_->layers.size(); ++i)
+      layers_[32 + i].loop = &loop_->layers[i];
+    config_.num_layers += 16;
+    config_.num_layers_all += 16;
+    bytes_ += loop_->bytes;
+    std::fprintf(
+        stderr, "Flash-Next loop adapter T=2, effective_layers=64, sha256=%s\n",
+        loop_->identity.c_str());
+    return true;
+  } catch (const std::exception& e) {
+    if (error)
+      *error = e.what();
+    return false;
+  }
 }
 
 }  // namespace gufo::models::qwen38_flash_next::rocm

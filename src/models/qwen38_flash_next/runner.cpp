@@ -276,6 +276,12 @@ public:
     // lifetime is an exact process-local identity; durable caches still
     // require the validated full artifact fingerprints below.
     if (!artifact_fingerprint.empty()) {
+      if (const auto loop_id = model_->LoopIdentity(); !loop_id.empty()) {
+        const auto identity = artifact_fingerprint + ":loop-t2:" + loop_id;
+        artifact_fingerprint = crypto::Sha256Hex(
+            {reinterpret_cast<const std::uint8_t*>(identity.data()),
+             identity.size()});
+      }
       component_identity_ = QwenFlashNextCompatibilityIdentity(
           artifact_fingerprint, use_mtp_ ? mtp_fingerprint : std::string{},
           use_mtp_, max_context_, max_draft_tokens_,
@@ -887,6 +893,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
       *error = "Qwen3.8-Flash-Next MTP HTTP decoding requires --mtp-model";
     return nullptr;
   }
+  const auto* loop =
+      ext::FindOption<std::string>(options.provider_options, "--loop-adapter");
   std::string load_error;
   auto model =
       Model::Load(options.model_path,
@@ -897,6 +905,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
                       .decode_concurrency =
                           DecodeConcurrencyForSessions(options.session_count),
                       .rope_scaling = rope_scaling,
+                      .loop_adapter_path = loop ? *loop : std::string{},
                   },
                   std::move(stages), std::move(weights), &load_error);
   if (!model) {

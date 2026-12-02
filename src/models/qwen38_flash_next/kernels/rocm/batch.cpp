@@ -70,6 +70,10 @@ Executor::Scratch Executor::RowScratch(const Scratch& b,
   auto s = b;
   s.tokens += r;
   s.res += r * c.HcDim();
+  if (s.loop_anchor) {
+    s.loop_anchor += r * c.HcDim();
+    s.loop_prev += r * c.HcDim();
+  }
   s.xn += r * c.HcDim();
   s.xn_half += r * c.HcDim();
   s.lo += r * c.hc_low_rank;
@@ -866,14 +870,21 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     return Moe(l, x, out, rows, error);
   const auto& c = config();
   const Scratch base = s_;
-  if (!DenseBatch(l.router, x, base.router, rows, error))
+  if (!DenseBatch(l.router, x, base.router, rows, error) ||
+      (l.loop && !LoopAdd(l.loop->router, x, base.router, rows,
+                          c.num_experts + 1, loop_work_, blas_, error)))
     return false;
   RouterTopK(base.router, c.num_experts + 1, base.ids, base.weights, rows,
              c.num_experts, c.num_experts_used, stream_);
-  if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up, rows,
-                       error) ||
-      !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
+  if (l.loop) {
+    if (!SharedExpertRows(l, x, rows, error))
+      return false;
+  } else if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up, rows,
+                              error) ||
+             !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows,
+                         error)) {
     return false;
+  }
   if (l.ffn_gate_exps.type == core::GgmlType::kQ4_K &&
       l.ffn_up_exps.type == core::GgmlType::kQ4_K) {
     const bool reuse_q8 =
@@ -1210,6 +1221,13 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
         }
       }
       UseScratch(base);
+      if (const auto* loop = model_->loop();
+          loop && LoopAdapter::ReadsResidual(il)) {
+        if (!loop->Before(il, base.res, base.loop_anchor, base.loop_prev, rows,
+                          loop_work_, blas_, stream_, error))
+          return false;
+        normed = false;
+      }
       if (!HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
                       rows, error))
         return false;
@@ -1236,6 +1254,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
           return false;
         }
       }
+      if (l.loop && !AddLoopInputs(l, base.mixed, rows, error))
+        return false;
       std::uint32_t gdn_active = 0;
       for (std::size_t i = 0; i < items.size(); ++i) {
         const auto& item = items[i];
@@ -1354,6 +1374,10 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                       error)) {
         return false;
       }
+      if (l.loop && !LoopAdd(l.linear ? l.loop->linear_out : l.loop->attn_out,
+                             l.linear ? base.gdn_out : base.ctx, base.block_out,
+                             rows, c.hidden_size, loop_work_, blas_, error))
+        return false;
       // This immediate combine/mix pair has no intervening residual reader.
       // Reuse the scalar route's existing exact fused decode implementation;
       // wider rows and deferred/other-format states keep the batched path.
@@ -1375,8 +1399,10 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
         return false;
       const float* next_norm =
           il + 1 < c.num_layers
-              ? (c.IsPleLayer(il + 1) ? nullptr
-                                      : layers[il + 1].hc_attn.norm.f32())
+              ? (c.IsPleLayer(il + 1) ||
+                         (model_->loop() && LoopAdapter::ReadsResidual(il + 1))
+                     ? nullptr
+                     : layers[il + 1].hc_attn.norm.f32())
               : model_->hc_head().norm.f32();
       UseScratch(base);
       CombineBatch(base.res, next_norm, rows);

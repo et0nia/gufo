@@ -70,7 +70,7 @@ struct GdnChainWords {
 };
 /// The chains of every linear-attention layer (ApplyGdnChains).
 struct GdnChainLayers {
-  static constexpr int kMax = 40;
+  static constexpr int kMax = 48;
   float* state[kMax]{};
   const float* ring[kMax]{};
   int count{0};
