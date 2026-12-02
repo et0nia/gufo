@@ -2134,6 +2134,47 @@ void CheckLoopedMtp(const std::shared_ptr<qfn::Model>& model) {
             << rejected << " rejected drafts and serialized snapshot restore\n";
 }
 
+void CheckLoopedCopy(const std::shared_ptr<qfn::Model>& model) {
+  namespace qt = gufo::tokenization;
+  std::string text;
+  for (int i = 0; i < 40; ++i)
+    text += "Across the river the red boat passes the old stone bridge. ";
+  text += "\n\nRepeat the passage above word for word, from the beginning.";
+  const std::array messages{qt::ChatMessage{qt::ChatRole::kUser, text}};
+  std::string error;
+  const auto encoded = qt::QwenChatTemplate::RenderAndTokenize(
+      model->tokenizer(), messages, {.enable_thinking = false}, &error);
+  Require(encoded.has_value(), error);
+  const std::vector<std::int32_t> prompt(encoded->begin(), encoded->end());
+  auto ar = model->CreateSession(gufo::core::SessionMode::kAutoregressive, 1024,
+                                 &error);
+  auto mtp =
+      model->CreateSession(gufo::core::SessionMode::kSpeculative, 1024, &error);
+  Require(ar && mtp && ar->Sync(prompt, &error) && mtp->Sync(prompt, &error),
+          error);
+  const sampling::SamplingConfig config{.temperature = 0.0F};
+  sampling::SamplerState sa(config, *encoded), sm(config, *encoded);
+  std::size_t seen = 0, widest = 0;
+  while (seen < 128) {
+    qfn::Session::DecodeResult block;
+    Require(mtp->DecodeStep(128 - seen, sm, &block, &error, false), error);
+    Require(!block.tokens.empty(), "empty T=2 copy verification");
+    widest = std::max(widest, block.tokens.size());
+    for (const auto token : block.tokens) {
+      qfn::Session::DecodeResult one;
+      Require(ar->DecodeStep(1, sa, &one, &error, false), error);
+      Require(one.tokens.size() == 1 && one.tokens.front() == token,
+              "T=2 wide copy diverged from greedy target at token " +
+                  std::to_string(seen));
+      ++seen;
+    }
+  }
+  Require(widest > 8 && mtp->Statistics().lookup_accepted > 0,
+          "T=2 copy did not exercise wide verification");
+  std::cout << "T=2 copy matched " << seen << " greedy tokens, widest accepted "
+            << widest << " rows\n";
+}
+
 int main(int argc, char** argv) {
   const bool loop_only =
       argc == 7 && std::string_view(argv[5]) == "--loop-adapter";
@@ -2179,7 +2220,7 @@ int main(int argc, char** argv) {
     std::string error;
     auto model = qfn::Model::Load(
         argv[2],
-        {.max_context = loop_only        ? 256u
+        {.max_context = loop_only        ? 1024u
                         : execution_only ? execution_tokens + 16
                                          : 6145u,
          .mtp_model_path = argv[4],
@@ -2190,6 +2231,7 @@ int main(int argc, char** argv) {
     Require(model != nullptr, error);
     if (loop_only) {
       CheckLoopedMtp(model);
+      CheckLoopedCopy(model);
       return 0;
     }
     CheckPreallocatedStateClaim(model);

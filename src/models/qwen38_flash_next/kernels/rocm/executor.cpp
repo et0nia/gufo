@@ -1206,7 +1206,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       ngram->ReserveGather(T * c.ple_heads);
   }
   if (model.loop()) {
-    e->loop_work_ = Alloc<float>(a, LoopAdapter::kWorkFloats, error_msg);
+    e->loop_work_ = Alloc<float>(a, T * LoopAdapter::kInputRanks, error_msg);
     if (!e->loop_work_)
       return nullptr;
   }
@@ -1485,7 +1485,8 @@ bool Executor::CarveRowScratch(
   // stable addresses for graph replay without reserving all three stages.
   float* const stage =
       f32(std::max({linear_floats, attention_floats, expert_floats,
-                    T * (linear_projection + hc_dim)}));
+                    T * (linear_projection + hc_dim),
+                    model.loop() ? T * LoopAdapter::kMixerWorkPerRow : 0}));
   if (stage == nullptr) {
     return false;
   }
@@ -3716,25 +3717,27 @@ bool Executor::DefaultAttention(
 
 bool Executor::AddLoopInputs(const DeviceLayer& l, const float* x,
                              unsigned rows, std::string* error) const {
-  const auto add = [&](const LoopPair& p, float* out, unsigned stride) {
-    return LoopAdd(p, x, out, rows, stride, loop_work_, blas_, error);
-  };
   const auto& a = *l.loop;
   if (l.linear) {
     const bool stacked = !l.ssm_in.empty();
-    return add(a.qkv, stacked ? s_.qkvz : s_.qkv,
-               stacked ? l.ssm_in.rows : a.qkv.out) &&
-           add(a.z, stacked ? s_.qkvz + a.qkv.out : s_.z,
-               stacked ? l.ssm_in.rows : a.z.out) &&
-           add(a.alpha, s_.alpha_beta, l.ssm_alpha_beta.rows) &&
-           add(a.beta, s_.alpha_beta + a.alpha.out, l.ssm_alpha_beta.rows);
+    const int pitch = static_cast<int>(l.ssm_in.rows);
+    const int gates = static_cast<int>(l.ssm_alpha_beta.rows);
+    return LoopAddInputs(
+        {{a.qkv, stacked ? s_.qkvz : s_.qkv, stacked ? pitch : a.qkv.out},
+         {a.z, stacked ? s_.qkvz + a.qkv.out : s_.z, stacked ? pitch : a.z.out},
+         {a.alpha, s_.alpha_beta, gates},
+         {a.beta, s_.alpha_beta + a.alpha.out, gates}},
+        x, rows, loop_work_, blas_, error);
   }
   if (l.attn_qkv.empty())
-    return add(a.q, s_.qg, a.q.out) && add(a.k, s_.k, a.k.out) &&
-           add(a.v, s_.v, a.v.out);
-  const auto pitch = l.attn_qkv.rows;
-  return add(a.q, s_.qg, pitch) && add(a.k, s_.qg + a.q.out, pitch) &&
-         add(a.v, s_.qg + a.q.out + a.k.out, pitch);
+    return LoopAddInputs(
+        {{a.q, s_.qg, a.q.out}, {a.k, s_.k, a.k.out}, {a.v, s_.v, a.v.out}}, x,
+        rows, loop_work_, blas_, error);
+  const int pitch = static_cast<int>(l.attn_qkv.rows);
+  return LoopAddInputs({{a.q, s_.qg, pitch},
+                        {a.k, s_.qg + a.q.out, pitch},
+                        {a.v, s_.qg + a.q.out + a.k.out, pitch}},
+                       x, rows, loop_work_, blas_, error);
 }
 
 bool Executor::LoopDenseOutput(const DeviceLayer& l, const float* x, float* out,
@@ -3815,13 +3818,15 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
 }
 
 bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
-                                std::uint32_t n_tokens,
-                                std::string* error_msg) const {
+                                std::uint32_t n_tokens, std::string* error_msg,
+                                bool batched) const {
   shexp_half_ready_ = false;
   if (l.loop) {
     const auto project = [&](const DeviceTensor& w, const LoopPair& p,
                              const float* in, float* y) {
-      return Dense(w, in, y, n_tokens, error_msg) &&
+      const bool projected = batched ? DenseBatch(w, in, y, n_tokens, error_msg)
+                                     : Dense(w, in, y, n_tokens, error_msg);
+      return projected &&
              LoopAdd(p, in, y, n_tokens, p.out, loop_work_, blas_, error_msg);
     };
     if (!project(l.shexp_gate, l.loop->shared_gate, x, s_.shexp_up) ||
@@ -4797,7 +4802,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const DeviceLayer& l = *view;
     if (const auto* loop = model_->loop();
         loop && LoopAdapter::ReadsResidual(il)) {
-      if (!loop->Before(il, s_.res, s_.loop_anchor, s_.loop_prev, n, loop_work_,
+      if (!loop->Before(il, s_.res, s_.loop_anchor, s_.loop_prev, n, s_.qkvz,
                         blas_, stream_, error_msg))
         return false;
       normed = false;

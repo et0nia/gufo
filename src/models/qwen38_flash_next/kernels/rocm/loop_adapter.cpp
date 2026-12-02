@@ -113,7 +113,8 @@ public:
   }
 
   LoopPair Lora(const std::string& p, unsigned in, unsigned out, bool core,
-                HeadOrder order = HeadOrder::Same) {
+                HeadOrder order = HeadOrder::Same,
+                std::vector<float>* input_group = nullptr) {
     const auto a = Get(p + ".lora_a", {16, in});
     const auto b = Get(p + ".lora_b", {out, 16});
     std::array<float, 16> scale{};
@@ -124,13 +125,15 @@ public:
       for (unsigned i = 0; i < 16; ++i)
         scale[i] *= 1.0F + pass[i] + rem[i];
     }
-    const float* device_a;
+    const float* device_a = nullptr;
     if (order == HeadOrder::Out) {
       std::vector<float> sorted(a.size());
       for (unsigned r = 0; r < 16; ++r)
         for (unsigned j = 0; j < in; ++j)
           sorted[r * in + j] = a[r * in + HfValueIndex(j, 128)];
       device_a = Upload(sorted);
+    } else if (input_group) {
+      input_group->insert(input_group->end(), a.begin(), a.end());
     } else {
       device_a = Upload(a);
     }
@@ -145,6 +148,15 @@ public:
         folded[i * 16 + j] = b[src * 16 + j] * scale[j];
     }
     return {device_a, Upload(folded), int(in), int(out), 16};
+  }
+
+  void FinishInputs(const std::vector<float>& weights,
+                    std::initializer_list<LoopPair*> pairs) {
+    const float* a = Upload(weights);
+    for (auto* p : pairs) {
+      p->a = a;
+      a += p->rank * p->in;
+    }
   }
 
   void Read() {
@@ -174,18 +186,25 @@ public:
         p = "coda." + std::to_string(i - 16) + ".";
       }
       auto& l = adapter_.layers[i];
+      std::vector<float> inputs;
       if ((i + 1) % 4) {
         const auto s = p + "linear_attn.";
-        l.qkv = Lora(s + "in_proj_qkv", 2560, 10240, core, HeadOrder::Qkv);
-        l.z = Lora(s + "in_proj_z", 2560, 6144, core, HeadOrder::Value);
-        l.alpha = Lora(s + "in_proj_a", 2560, 48, core, HeadOrder::Scalar);
-        l.beta = Lora(s + "in_proj_b", 2560, 48, core, HeadOrder::Scalar);
+        l.qkv =
+            Lora(s + "in_proj_qkv", 2560, 10240, core, HeadOrder::Qkv, &inputs);
+        l.z =
+            Lora(s + "in_proj_z", 2560, 6144, core, HeadOrder::Value, &inputs);
+        l.alpha =
+            Lora(s + "in_proj_a", 2560, 48, core, HeadOrder::Scalar, &inputs);
+        l.beta =
+            Lora(s + "in_proj_b", 2560, 48, core, HeadOrder::Scalar, &inputs);
+        FinishInputs(inputs, {&l.qkv, &l.z, &l.alpha, &l.beta});
         l.linear_out = Lora(s + "out_proj", 6144, 2560, core, HeadOrder::Out);
       } else {
         const auto s = p + "self_attn.";
-        l.q = Lora(s + "q_proj", 2560, 12288, core);
-        l.k = Lora(s + "k_proj", 2560, 512, core);
-        l.v = Lora(s + "v_proj", 2560, 512, core);
+        l.q = Lora(s + "q_proj", 2560, 12288, core, HeadOrder::Same, &inputs);
+        l.k = Lora(s + "k_proj", 2560, 512, core, HeadOrder::Same, &inputs);
+        l.v = Lora(s + "v_proj", 2560, 512, core, HeadOrder::Same, &inputs);
+        FinishInputs(inputs, {&l.q, &l.k, &l.v});
         l.attn_out = Lora(s + "o_proj", 6144, 2560, core);
       }
       l.router = Lora(p + "mlp.gate", 2560, 512, core);

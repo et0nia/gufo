@@ -839,7 +839,8 @@ private:
   bool LoopDenseOutput(const DeviceLayer& layer, const float* x, float* out,
                        unsigned rows, std::string* error) const;
   bool SharedExpertRows(const DeviceLayer& l, const float* x,
-                        std::uint32_t n_tokens, std::string* error_msg) const;
+                        std::uint32_t n_tokens, std::string* error_msg,
+                        bool batched = false) const;
   /// The MoE epilogue into `out` (MoeExperts' tail): F16 down rows leave it
   /// to the following combine when `out` is s_.block_out.
   void MoeEpilogueRows(float* out, std::uint32_t n_tokens,

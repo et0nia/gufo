@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -15,6 +16,12 @@ struct LoopPair {
   const float* a{};
   const float* b{};
   int in{}, out{}, rank{};
+};
+
+struct LoopOutput {
+  const LoopPair& pair;
+  float* output;
+  int stride;
 };
 
 struct LoopLayer {
@@ -35,8 +42,8 @@ struct LoopMixer {
 /// layers 48..55 carry the coda corrections.
 struct LoopAdapter {
   static constexpr int kWidth = 10240;
-  static constexpr int kTile = 64;
-  static constexpr std::size_t kWorkFloats = kTile * (3 * kWidth + 128 + 4);
+  static constexpr int kInputRanks = 4 * 16;
+  static constexpr std::size_t kMixerWorkPerRow = 3 * kWidth + 128 + 4;
   static bool ReadsResidual(unsigned layer) {
     return layer == 16 || (layer >= 32 && layer < 48);
   }
@@ -60,5 +67,11 @@ struct LoopAdapter {
 
 bool LoopAdd(const LoopPair& pair, const float* x, float* y, int rows,
              int stride, float* work, hipblasHandle_t blas, std::string* error);
+
+/// Input projections of one layer have consecutive A matrices in checkpoint
+/// order.
+bool LoopAddInputs(std::initializer_list<LoopOutput> outputs, const float* x,
+                   int rows, float* work, hipblasHandle_t blas,
+                   std::string* error);
 
 }  // namespace gufo::models::qwen38_flash_next::rocm

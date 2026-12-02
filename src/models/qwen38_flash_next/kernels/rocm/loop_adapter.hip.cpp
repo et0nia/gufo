@@ -1,13 +1,11 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/loop_adapter.hpp"
 
-#include <algorithm>
 #include <cmath>
 
 namespace gufo::models::qwen38_flash_next::rocm {
 namespace {
 constexpr int kWidth = LoopAdapter::kWidth;
 constexpr int kGroup = kWidth / 4;
-constexpr int kTile = LoopAdapter::kTile;
 
 __global__ void NormalizeStreams(const float* prev, const float* anchor,
                                  LoopMixer mix, float* norm, float* rms) {
@@ -64,40 +62,44 @@ __global__ void MixRows(float* res, const float* anchor, const float* norm,
   }
 }
 
-bool Project(const LoopPair& p, const float* x, float* y, int n, int stride,
-             float* low, bool add, hipblasHandle_t blas, std::string* error) {
+bool Down(const LoopPair& p, const float* x, int rows, float* low,
+          hipblasHandle_t blas) {
   constexpr float one = 1, zero = 0;
-  if (hipblasSgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, p.rank, n, p.in, &one, p.a,
-                   p.in, x, p.in, &zero, low,
-                   p.rank) != HIPBLAS_STATUS_SUCCESS ||
-      hipblasSgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, p.out, n, p.rank, &one,
-                   p.b, p.rank, low, p.rank, add ? &one : &zero, y,
-                   stride) != HIPBLAS_STATUS_SUCCESS) {
-    if (error)
-      *error = "loop adapter FP32 projection failed";
-    return false;
-  }
-  return true;
+  return hipblasSgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, p.rank, rows, p.in,
+                      &one, p.a, p.in, x, p.in, &zero, low,
+                      p.rank) == HIPBLAS_STATUS_SUCCESS;
+}
+
+bool Up(const LoopPair& p, const float* low, float* y, int stride, int rows,
+        bool add, hipblasHandle_t blas) {
+  constexpr float one = 1, zero = 0;
+  return hipblasSgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, p.out, rows, p.rank,
+                      &one, p.b, p.rank, low, p.rank, add ? &one : &zero, y,
+                      stride) == HIPBLAS_STATUS_SUCCESS;
+}
+
+bool Projected(bool ok, std::string* error) {
+  if (!ok && error)
+    *error = "loop adapter FP32 projection failed";
+  return ok;
 }
 
 bool Mix(const LoopMixer& m, float* res, const float* anchor, const float* prev,
          int rows, float* work, hipblasHandle_t blas, hipStream_t stream,
          std::string* error) {
-  float* low = work + 2 * kWidth * kTile;
-  float* delta = low + 128 * kTile;
-  float* rms = delta + kWidth * kTile;
-  for (int t = 0; t < rows; t += kTile) {
-    const int n = std::min(kTile, rows - t);
-    const auto off = std::size_t(t) * kWidth;
-    const float* a = anchor ? anchor + off : nullptr;
-    NormalizeStreams<<<dim3(4, n), 256, 0, stream>>>(prev + off, a, m, work,
-                                                     rms);
-    if (!Project(m.projection, work, delta, n, kWidth, low, false, blas, error))
-      return false;
-    const int count = n * kWidth;
-    MixRows<<<(count + 255) / 256, 256, 0, stream>>>(res + off, a, work, rms,
-                                                     delta, m, count);
-  }
+  const auto& p = m.projection;
+  float* low = work + std::size_t(rows) * p.in;
+  float* delta = low + rows * p.rank;
+  float* rms = delta + std::size_t(rows) * kWidth;
+  NormalizeStreams<<<dim3(4, rows), 256, 0, stream>>>(prev, anchor, m, work,
+                                                      rms);
+  if (!Projected(Down(p, work, rows, low, blas) &&
+                     Up(p, low, delta, kWidth, rows, false, blas),
+                 error))
+    return false;
+  const int count = rows * kWidth;
+  MixRows<<<(count + 255) / 256, 256, 0, stream>>>(res, anchor, work, rms,
+                                                   delta, m, count);
   const auto status = hipGetLastError();
   if (status != hipSuccess && error)
     *error = hipGetErrorString(status);
@@ -107,10 +109,39 @@ bool Mix(const LoopMixer& m, float* res, const float* anchor, const float* prev,
 
 bool LoopAdd(const LoopPair& p, const float* x, float* y, int rows, int stride,
              float* work, hipblasHandle_t blas, std::string* error) {
-  for (int i = 0; i < rows; i += kTile)
-    if (!Project(p, x + std::size_t(i) * p.in, y + std::size_t(i) * stride,
-                 std::min(kTile, rows - i), stride, work, true, blas, error))
+  return Projected(
+      Down(p, x, rows, work, blas) && Up(p, work, y, stride, rows, true, blas),
+      error);
+}
+
+bool LoopAddInputs(std::initializer_list<LoopOutput> outputs, const float* x,
+                   int rows, float* work, hipblasHandle_t blas,
+                   std::string* error) {
+  // Preserve the individual projections used by greedy and wide verification.
+  if (rows <= 64) {
+    for (const auto& [p, y, stride] : outputs)
+      if (!LoopAdd(p, x, y, rows, stride, work, blas, error))
+        return false;
+    return true;
+  }
+  // A single taller matrix changes rocBLAS's K traversal on gfx1151.
+  // Batch independent rank-16 products so each one keeps its original grid.
+  const auto& first = outputs.begin()->pair;
+  const auto block = std::size_t(rows) * first.rank;
+  constexpr float one = 1, zero = 0;
+  if (!Projected(
+          hipblasSgemmStridedBatched(
+              blas, HIPBLAS_OP_T, HIPBLAS_OP_N, first.rank, rows, first.in,
+              &one, first.a, first.in, first.rank * first.in, x, first.in, 0,
+              &zero, work, first.rank, block,
+              static_cast<int>(outputs.size())) == HIPBLAS_STATUS_SUCCESS,
+          error))
+    return false;
+  for (const auto& [p, y, stride] : outputs) {
+    if (!Projected(Up(p, work, y, stride, rows, true, blas), error))
       return false;
+    work += block;
+  }
   return true;
 }
 

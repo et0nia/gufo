@@ -877,7 +877,7 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
   RouterTopK(base.router, c.num_experts + 1, base.ids, base.weights, rows,
              c.num_experts, c.num_experts_used, stream_);
   if (l.loop) {
-    if (!SharedExpertRows(l, x, rows, error))
+    if (!SharedExpertRows(l, x, rows, error, true))
       return false;
   } else if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up, rows,
                               error) ||
@@ -1224,7 +1224,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       if (const auto* loop = model_->loop();
           loop && LoopAdapter::ReadsResidual(il)) {
         if (!loop->Before(il, base.res, base.loop_anchor, base.loop_prev, rows,
-                          loop_work_, blas_, stream_, error))
+                          base.qkvz, blas_, stream_, error))
           return false;
         normed = false;
       }

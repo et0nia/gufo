@@ -277,7 +277,7 @@ public:
     // require the validated full artifact fingerprints below.
     if (!artifact_fingerprint.empty()) {
       if (const auto loop_id = model_->LoopIdentity(); !loop_id.empty()) {
-        const auto identity = artifact_fingerprint + ":loop-t2:" + loop_id;
+        const auto identity = artifact_fingerprint + ":loop-t2-v2:" + loop_id;
         artifact_fingerprint = crypto::Sha256Hex(
             {reinterpret_cast<const std::uint8_t*>(identity.data()),
              identity.size()});

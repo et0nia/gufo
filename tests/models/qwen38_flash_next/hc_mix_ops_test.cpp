@@ -659,7 +659,7 @@ void CheckLoopAdapter(const std::string& path) {
   }
   auto adapter = q::LoopAdapter::Load(path);
   HipBuffer<float> res(width), saved(width), last(width),
-      scratch(q::LoopAdapter::kWorkFloats);
+      scratch(q::LoopAdapter::kMixerWorkPerRow);
   hipblasHandle_t blas{};
   if (hipblasCreate(&blas) != HIPBLAS_STATUS_SUCCESS)
     throw std::runtime_error("hipBLAS init");
@@ -703,6 +703,42 @@ void CheckLoopAdapter(const std::string& path) {
       throw std::runtime_error(error);
     check(ordered, Download(&result, 48));
   }
+  // Distinct token rows and a sentinel column check the grouped low-rank
+  // offsets and both slices of the stacked alpha/beta output.
+  constexpr int rows = 67, pitch = 97;
+  auto batch = MakeValues(rows * kHidden, 557, 0.7F);
+  std::vector<float> expected_gates(rows * pitch, 0.125F);
+  const auto& l = adapter->layers[0];
+  HipBuffer<float> inputs(batch.size()), qkv(rows * l.qkv.out),
+      z(rows * l.z.out), gates(expected_gates.size()),
+      ranks(rows * q::LoopAdapter::kInputRanks);
+  CheckHip(hipMemset(qkv.get(), 0, qkv.bytes()), "clear loop QKV");
+  CheckHip(hipMemset(z.get(), 0, z.bytes()), "clear loop Z");
+  Upload(&inputs, batch);
+  Upload(&gates, expected_gates);
+  if (!q::LoopAddInputs({{l.qkv, qkv.get(), l.qkv.out},
+                         {l.z, z.get(), l.z.out},
+                         {l.alpha, gates.get(), pitch},
+                         {l.beta, gates.get() + 48, pitch}},
+                        inputs.get(), rows, ranks.get(), blas, &error))
+    throw std::runtime_error(error);
+  for (int t = 0; t < rows; ++t) {
+    std::vector<float> row(batch.begin() + t * kHidden,
+                           batch.begin() + (t + 1) * kHidden);
+    for (int j = 0; j < 2; ++j) {
+      const std::string p =
+          std::string("core_steps.0.layer.linear_attn.in_proj_") +
+          (j == 0 ? "a." : "b.");
+      auto low = matvec(weight(p + "lora_a"), row, 16);
+      for (int r = 0; r < 16; ++r)
+        low[r] *=
+            2 * (1 + weight(p + "pass_delta")[r] + weight(p + "rem_delta")[r]);
+      const auto values = matvec(weight(p + "lora_b"), low, 48);
+      for (int h = 0; h < 48; ++h)
+        expected_gates[t * pitch + j * 48 + h] += values[(h % 16) * 3 + h / 16];
+    }
+  }
+  check(expected_gates, Download(&gates, expected_gates.size()));
   std::cout << "T=2 workspace, mixer, core and coda LoRA match independent "
                "FP32 reference\n";
 }
