@@ -365,6 +365,39 @@ void CheckSampledSubsetCosts() {
   }
 }
 
+void CheckLoopedCosts() {
+  for (unsigned context : {0, 2048, 4096, 32768, 131072, 262144}) {
+    const auto full = qfn::MtpCycleCosts(context, 1, false, true);
+    const auto subset = qfn::MtpCycleCosts(context, 1, true, true);
+    Require(full[0] > 0.0F && subset[0] > 0.0F,
+            "looped AR baseline cost is not positive");
+    for (unsigned width = 1; width < subset.size(); ++width) {
+      Require(std::isfinite(full[width]) && full[width] > full[width - 1],
+              "looped full-head costs do not increase with width");
+      Require(std::isfinite(subset[width]) && subset[width] > subset[width - 1],
+              "looped sampled-head costs do not increase with width");
+      if (context <= 32768)
+        Require(subset[width] / subset[0] < full[width] / full[0],
+                "looped sampled-head lost its relative saving");
+    }
+    for (unsigned c = 2; c <= 8; ++c) {
+      Require(qfn::MtpCycleCosts(context, c, false, true) ==
+                  qfn::MtpCycleCosts(context, c, false, false),
+              "looped C1 calibration changed a concurrent cost");
+      Require(qfn::MtpCycleCosts(context, c, true, true) ==
+                  qfn::MtpCycleCosts(context, c, true, false),
+              "looped C1 sampled calibration changed a concurrent cost");
+    }
+  }
+  qfn::MtpLengthController looped(7, 1, true);
+  for (unsigned i = 0; i < 8; ++i) {
+    const auto len = looped.Choose(7, 4096, 1, true);
+    looped.Observe(len, len, 4096, 1, true);
+  }
+  Require(looped.Choose(7, 4096, 1, true) == 7,
+          "looped controller did not reach max width on perfect acceptance");
+}
+
 void CheckBatchProfitability() {
   qfn::MtpLengthController a(7), b(7);
   for (unsigned i = 0; i < 12; ++i) {
@@ -545,6 +578,7 @@ int main() {
     CheckPolicyConcurrency();
     CheckCalibratedCosts();
     CheckSampledSubsetCosts();
+    CheckLoopedCosts();
     CheckBatchProfitability();
     CheckCompactProposals();
     CheckSampledOutputFrequencies();

@@ -1016,6 +1016,7 @@ private:
   hipEvent_t counts_ready_{nullptr};
   hipblasHandle_t blas_{nullptr};
   float* loop_work_{};
+  float* loop_side_work_{};
   std::unique_ptr<BlasLt> blaslt_;
 
   // Scratch, sized for max_batch tokens. Names follow reference.cpp.

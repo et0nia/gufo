@@ -984,6 +984,131 @@ __global__ void HcCombineVec4Kernel(
   }
 }
 
+template<bool kInject>
+__global__ void RmsNormF16Q8TiledKernel(const float* res, const float* gamma,
+                                        __half* xn, void* xn_q8,
+                                        std::uint32_t hidden, float eps,
+                                        const float* inject_w,
+                                        float* inject_out) {
+  constexpr std::uint32_t kStreams = 4;
+  constexpr std::uint32_t kMaxChunks = 10;  // 4 x 2560 / 4 / kThreads
+  __shared__ float shared[kStreams][kThreads / 32];
+  __shared__ __half2 s_xn[kInject ? kMaxChunks * kThreads * 2 : 1];
+  const std::uint32_t t = blockIdx.x;
+  const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
+  const float* src = res + static_cast<std::size_t>(t) * hc_dim;
+  float4 v[kMaxChunks];
+  float ss[kStreams] = {0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+  for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
+    const std::uint32_t e = (c * kThreads + threadIdx.x) * 4;
+    v[c] = float4{0.0F, 0.0F, 0.0F, 0.0F};
+    if (e < hc_dim) {
+      const std::uint32_t s = e / hidden;
+      v[c] = *reinterpret_cast<const float4*>(src + e);
+      const float sq =
+          v[c].x * v[c].x + v[c].y * v[c].y + v[c].z * v[c].z + v[c].w * v[c].w;
+#pragma unroll
+      for (std::uint32_t k = 0; k < kStreams; ++k) {
+        ss[k] += (k == s) ? sq : 0.0F;
+      }
+    }
+  }
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t wave = threadIdx.x >> 5u;
+#pragma unroll
+  for (std::uint32_t k = 0; k < kStreams; ++k) {
+    ss[k] = WaveSum(ss[k]);
+    if (lane == 0) {
+      shared[k][wave] = ss[k];
+    }
+  }
+  __syncthreads();
+  float scale[kStreams];
+#pragma unroll
+  for (std::uint32_t k = 0; k < kStreams; ++k) {
+    float total = 0.0F;
+    for (std::uint32_t q = 0; q < kThreads / 32; ++q) {
+      total += shared[k][q];
+    }
+    scale[k] = rsqrtf(total / static_cast<float>(hidden) + eps);
+  }
+  const std::size_t num_blocks = hc_dim / 32;
+#pragma unroll
+  for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
+    const std::uint32_t e = (c * kThreads + threadIdx.x) * 4;
+    float4 n{0.0F, 0.0F, 0.0F, 0.0F};
+    if (e < hc_dim) {
+      const std::uint32_t s = e / hidden;
+      const float sc = scale[s];
+      const float4 gm = *reinterpret_cast<const float4*>(gamma + e);
+      n = float4{v[c].x * sc * gm.x, v[c].y * sc * gm.y, v[c].z * sc * gm.z,
+                 v[c].w * sc * gm.w};
+      __half* out = xn + (static_cast<std::size_t>(t) * hc_dim) + e;
+      const __half2 lo = __floats2half2_rn(n.x, n.y);
+      const __half2 hi = __floats2half2_rn(n.z, n.w);
+      *reinterpret_cast<__half2*>(out) = lo;
+      *reinterpret_cast<__half2*>(out + 2) = hi;
+      if constexpr (kInject) {
+        s_xn[e / 2] = lo;
+        s_xn[e / 2 + 1] = hi;
+      }
+    }
+    if (xn_q8 == nullptr) {
+      continue;
+    }
+    float max_abs =
+        fmaxf(fmaxf(fabsf(n.x), fabsf(n.y)), fmaxf(fabsf(n.z), fabsf(n.w)));
+    for (int off = 4; off > 0; off >>= 1) {
+      max_abs = fmaxf(max_abs, XorLane(max_abs, off));
+    }
+    if (e < hc_dim) {
+      const float d = max_abs / 127.0F;
+      const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
+      const auto q0 = static_cast<std::uint32_t>(static_cast<std::uint8_t>(
+          static_cast<std::int8_t>(roundf(n.x * id))));
+      const auto q1 = static_cast<std::uint32_t>(static_cast<std::uint8_t>(
+          static_cast<std::int8_t>(roundf(n.y * id))));
+      const auto q2 = static_cast<std::uint32_t>(static_cast<std::uint8_t>(
+          static_cast<std::int8_t>(roundf(n.z * id))));
+      const auto q3 = static_cast<std::uint32_t>(static_cast<std::uint8_t>(
+          static_cast<std::int8_t>(roundf(n.w * id))));
+      const std::size_t kb = e / 32;
+      const std::uint32_t pos = e % 32;
+      std::int8_t* tile =
+          Q8ActTile(xn_q8, num_blocks, t / kQ8ActTileTokens, kb);
+      const std::size_t tl = t % kQ8ActTileTokens;
+      *reinterpret_cast<std::uint32_t*>(tile + ((pos >> 4u) * 256) + (tl * 16) +
+                                        (pos & 15u)) =
+          q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+      if (pos == 0) {
+        *reinterpret_cast<float*>(tile + kQ8ActScaleOffset +
+                                  (tl * sizeof(float))) = d;
+      }
+    }
+  }
+  if constexpr (kInject) {
+    const std::uint32_t parts = (hidden + kThreads * 4 - 1) / (kThreads * 4);
+    __syncthreads();
+    for (std::uint32_t c = 0; c < parts; ++c) {
+      const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
+      float4 part[kStreams];
+#pragma unroll
+      for (std::uint32_t s = 0; s < kStreams; ++s) {
+        part[s] = float4{0.0F, 0.0F, 0.0F, 0.0F};
+        if (i < hidden) {
+          const std::size_t e = static_cast<std::size_t>(s) * hidden + i;
+          const __half2 lo = s_xn[e / 2];
+          const __half2 hi = s_xn[e / 2 + 1];
+          part[s] = float4{__low2float(lo), __high2float(lo), __low2float(hi),
+                           __high2float(hi)};
+        }
+      }
+      HcInjectPart(part, inject_w, inject_out, shared, t, c, parts, hidden);
+    }
+  }
+}
+
 /// HcCombineVec4Kernel<__half> with the MoE epilogue fused in: the block
 /// output row is formed in registers from the routed experts' F16 rows,
 /// their weights and the gated shared expert (MoeEpilogueVec4Kernel), so the
@@ -8113,6 +8238,27 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
   return false;
 }
 
+bool RmsNormF16Q8Tiled(const float* res, const float* gamma, __half* xn,
+                       void* xn_q8, std::uint32_t n_tokens,
+                       std::uint32_t hidden, std::uint32_t streams, float eps,
+                       hipStream_t stream, float* inject_out,
+                       const float* inject_w) {
+  if (n_tokens == 0 || res == nullptr || gamma == nullptr || xn == nullptr ||
+      streams != 4 || hidden == 0 || hidden % 128 != 0 || hidden > 2560) {
+    return false;
+  }
+  if (inject_w != nullptr && inject_out != nullptr) {
+    hipLaunchKernelGGL(RmsNormF16Q8TiledKernel<true>, dim3(n_tokens),
+                       dim3(kThreads), 0, stream, res, gamma, xn, xn_q8, hidden,
+                       eps, inject_w, inject_out);
+  } else {
+    hipLaunchKernelGGL(RmsNormF16Q8TiledKernel<false>, dim3(n_tokens),
+                       dim3(kThreads), 0, stream, res, gamma, xn, xn_q8, hidden,
+                       eps, nullptr, nullptr);
+  }
+  return true;
+}
+
 void SiluScale(float* x, float scale, std::size_t count, hipStream_t stream) {
   hipLaunchKernelGGL(SiluScaleKernel, dim3(Blocks(count)), dim3(kThreads), 0,
                      stream, x, scale, count);
@@ -8569,7 +8715,7 @@ struct AttentionProjectionOutput {
 template<int BM, int BN, int BK, int WM, int WN, int kRowGroup = 1,
          bool kHcMix = false, bool kSsmConv = false, bool kAttention = false,
          bool kHalfWeights = false, bool kBf16 = false, bool kStrided = false,
-         bool kYarn = false>
+         bool kYarn = false, bool kLora = false>
 __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     const void* __restrict__ w, const __half* __restrict__ x,
     float* __restrict__ y, std::size_t batch, std::size_t m, std::size_t k,
@@ -8577,7 +8723,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     void* mixed_q8 = nullptr, const float* conv_w = nullptr,
     float* conv_out = nullptr, AttentionProjectionOutput attention = {},
     PassCheckpoints checkpoint_rows = {}, std::size_t input_stride = 0,
-    std::uint32_t first_row_tile = 0) {
+    std::uint32_t first_row_tile = 0, LoraEpilogue lora = {}) {
   static_assert(WM * WN == 8, "256 threads is 8 waves");
   static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
   static_assert(!(kBf16 && kHalfWeights));
@@ -8605,8 +8751,13 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   constexpr int kTransposeChunks = 8 *
                                    (kSsmConv ? kSsmProjectionTileTokens : 16) *
                                    36 * sizeof(float) / sizeof(uint4);
-  constexpr int kLdsStorage =
+  constexpr int kLoraFloats = kLora ? (16 * BM + BN * 17) : 0;
+  constexpr int kLoraChunks = (kLoraFloats * static_cast<int>(sizeof(float)) +
+                               static_cast<int>(sizeof(uint4)) - 1) /
+                              static_cast<int>(sizeof(uint4));
+  constexpr int kLdsBase =
       kLdsChunks < kTransposeChunks ? kTransposeChunks : kLdsChunks;
+  constexpr int kLdsStorage = kLdsBase < kLoraChunks ? kLoraChunks : kLdsBase;
   __shared__ __attribute__((aligned(16))) uint4 s_lds[kLdsStorage];
   auto* s_a = reinterpret_cast<uint4(*)[BM][4]>(s_lds);
   auto* s_b = reinterpret_cast<uint4(*)[BN][4]>(
@@ -8879,6 +9030,67 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
 #pragma unroll
       for (int j = 0; j < kWaveTokTiles; ++j)
         acc[i][j] += acc_high[i][j];
+    }
+  }
+
+  if constexpr (kLora) {
+    int seg_idx = -1;
+    int seg_start = 0;
+    for (std::uint32_t s = 0; s < lora.count; ++s) {
+      if (static_cast<std::uint32_t>(r_block) < lora.seg[s].row_end) {
+        seg_idx = static_cast<int>(s);
+        break;
+      }
+      seg_start = static_cast<int>(lora.seg[s].row_end);
+    }
+    if (seg_idx >= 0 && lora.seg[seg_idx].b_t != nullptr &&
+        lora.seg[seg_idx].low != nullptr) {
+      const float* b_t = lora.seg[seg_idx].b_t;
+      const float* low = lora.seg[seg_idx].low;
+      const int seg_rows =
+          static_cast<int>(lora.seg[seg_idx].row_end) - seg_start;
+      const int local_r_base = r_block - seg_start;
+      float* s_bt = reinterpret_cast<float*>(s_lds);
+      float* s_low = s_bt + 16 * BM;
+      constexpr int kBtFloats = 16 * BM;
+      for (int idx = tid; idx < kBtFloats; idx += 256) {
+        const int r = idx / BM;
+        const int ml = idx % BM;
+        const int sr = local_r_base + ml;
+        s_bt[idx] = sr < seg_rows
+                        ? b_t[static_cast<std::size_t>(r) * seg_rows + sr]
+                        : 0.0F;
+      }
+      constexpr int kLowFloats = BN * 16;
+      for (int idx = tid; idx < kLowFloats; idx += 256) {
+        const int tl = idx >> 4;
+        const int r = idx & 15;
+        const std::size_t tok = static_cast<std::size_t>(t_block + tl);
+        s_low[tl * 17 + r] = tok < batch ? low[tok * 16 + r] : 0.0F;
+      }
+      __syncthreads();
+#pragma nounroll
+      for (int r = 0; r < 16; ++r) {
+        float lv[kWaveTokTiles];
+#pragma unroll
+        for (int j = 0; j < kWaveTokTiles; ++j) {
+          const int tl = ((wave_tok * kWaveTokTiles) + j) * 16 + sub_lane;
+          lv[j] = s_low[tl * 17 + r];
+        }
+#pragma unroll
+        for (int i = 0; i < kWaveRowTiles; ++i) {
+          const int rl_base = ((wave_row * kWaveRowTiles) + i) * 16 + half_id;
+#pragma unroll
+          for (int l = 0; l < 8; ++l) {
+            const float bv = s_bt[r * BM + rl_base + 2 * l];
+#pragma unroll
+            for (int j = 0; j < kWaveTokTiles; ++j) {
+              acc[i][j][l] = __fmaf_rn(bv, lv[j], acc[i][j][l]);
+            }
+          }
+        }
+      }
+      __syncthreads();
     }
   }
 
@@ -9182,7 +9394,7 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       std::uint32_t n_tokens, const std::uint32_t* position,
                       float theta, float eps, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope,
-                      const YarnRope& yarn) {
+                      const YarnRope& yarn, LoraEpilogue lora) {
   if (n_tokens == 0 || weights == nullptr || input == nullptr ||
       q_gamma == nullptr || k_gamma == nullptr || query == nullptr ||
       gate == nullptr || keys == nullptr || values == nullptr ||
@@ -9196,6 +9408,24 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
   // (8.8 to 7.9 ms at 4,096 tokens). One K block per LDS stage halves the
   // stage to 24 KB, so three blocks share a WGP instead of two (7.8 to
   // 7.3 ms); the K order is unchanged.
+  if (lora.count != 0) {
+    if (yarn.enabled != 0) {
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<256, 128, 1, 8, 1, 4, false, false, true, false,
+                              false, false, true, true>),
+          dim3((n_tokens + 127) / 128, 52), dim3(kThreads), 0, stream, weights,
+          input, nullptr, n_tokens, 13312, 2560, nullptr, nullptr, nullptr,
+          nullptr, nullptr, output, PassCheckpoints{}, 0, 0, lora);
+      return true;
+    }
+    hipLaunchKernelGGL(
+        (DenseF16GEMMKernel<256, 128, 1, 8, 1, 4, false, false, true, false,
+                            false, false, false, true>),
+        dim3((n_tokens + 127) / 128, 52), dim3(kThreads), 0, stream, weights,
+        input, nullptr, n_tokens, 13312, 2560, nullptr, nullptr, nullptr,
+        nullptr, nullptr, output, PassCheckpoints{}, 0, 0, lora);
+    return true;
+  }
   if (yarn.enabled != 0) {
     hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 8, 1, 4, false, false,
                                            true, false, false, false, true>),
@@ -9272,9 +9502,64 @@ bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,
 
 bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
                   std::size_t m, std::size_t k, hipStream_t stream,
-                  std::size_t input_stride) {
+                  std::size_t input_stride, LoraEpilogue lora) {
   if (m == 0 || k == 0 || batch == 0 || k % 32 != 0) {
     return false;
+  }
+  if (lora.count != 0) {
+    if (input_stride != 0 && input_stride != k) {
+      if (batch < 1024 || m != 2560 || k != 6144 || input_stride < k ||
+          input_stride % 8 != 0)
+        return false;
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<256, 128, 2, 8, 1, 5, false, false, false, false,
+                              false, true, false, true>),
+          dim3((batch + 127) / 128, (m + 255) / 256), dim3(kThreads), 0, stream,
+          w, x, out, batch, m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
+          AttentionProjectionOutput{}, PassCheckpoints{}, input_stride, 0,
+          lora);
+      return true;
+    }
+    if (batch >= 96) {
+      constexpr int kWideBM = 256;
+      constexpr int kBN = 128;
+      const dim3 grid(static_cast<unsigned int>((batch + kBN - 1) / kBN),
+                      static_cast<unsigned int>((m + kWideBM - 1) / kWideBM));
+      if (batch >= 1024 && m == 2560 && k == 6144) {
+        hipLaunchKernelGGL(
+            (DenseF16GEMMKernel<kWideBM, kBN, 2, 8, 1, 5, false, false, false,
+                                false, false, false, false, true>),
+            grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k, nullptr,
+            nullptr, nullptr, nullptr, nullptr, AttentionProjectionOutput{},
+            PassCheckpoints{}, 0, 0, lora);
+      } else if (batch >= 1024 && m == 2560) {
+        hipLaunchKernelGGL(
+            (DenseF16GEMMKernel<kWideBM, kBN, 1, 4, 2, 2, false, false, false,
+                                false, false, false, false, true>),
+            grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k, nullptr,
+            nullptr, nullptr, nullptr, nullptr, AttentionProjectionOutput{},
+            PassCheckpoints{}, 0, 0, lora);
+      } else {
+        hipLaunchKernelGGL(
+            (DenseF16GEMMKernel<kWideBM, kBN, 1, 4, 2, 1, false, false, false,
+                                false, false, false, false, true>),
+            grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k, nullptr,
+            nullptr, nullptr, nullptr, nullptr, AttentionProjectionOutput{},
+            PassCheckpoints{}, 0, 0, lora);
+      }
+      return true;
+    }
+    constexpr int kBM = 128;
+    constexpr int kBN = 64;
+    const dim3 grid(static_cast<unsigned int>((batch + kBN - 1) / kBN),
+                    static_cast<unsigned int>((m + kBM - 1) / kBM));
+    hipLaunchKernelGGL(
+        (DenseF16GEMMKernel<kBM, kBN, 4, 4, 2, 1, false, false, false, false,
+                            false, false, false, true>),
+        grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k, nullptr,
+        nullptr, nullptr, nullptr, nullptr, AttentionProjectionOutput{},
+        PassCheckpoints{}, 0, 0, lora);
+    return true;
   }
   if (input_stride != 0 && input_stride != k) {
     if (batch < 1024 || m != 2560 || k != 6144 || input_stride < k ||
@@ -9344,7 +9629,8 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
                      std::uint32_t channels, std::uint32_t kernel,
                      hipStream_t stream, PassCheckpoints checkpoints,
-                     hipStream_t z_stream, hipEvent_t z_start) {
+                     hipStream_t z_stream, hipEvent_t z_start,
+                     LoraEpilogue lora) {
   if (n_tokens == 0 || m != 16384 || k != 2560 || channels != 10240 ||
       kernel != kSsmConvTaps) {
     return false;
@@ -9352,10 +9638,20 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
   // Row-tile pairs per token tile in launch order (-0.9 %).
   const unsigned token_tiles = (n_tokens + 127) / 128;
   const unsigned qkv_tiles = z_stream != nullptr ? channels / 256 : m / 256;
-  hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 2, 8, 1, 2, false, true>),
-                     dim3(token_tiles, qkv_tiles), dim3(kThreads), 0, stream, w,
-                     x, qkvz, n_tokens, m, k, nullptr, nullptr, nullptr, conv_w,
-                     convolved, AttentionProjectionOutput{}, checkpoints);
+  if (lora.count != 0) {
+    hipLaunchKernelGGL(
+        (DenseF16GEMMKernel<256, 128, 2, 8, 1, 2, false, true, false, false,
+                            false, false, false, true>),
+        dim3(token_tiles, qkv_tiles), dim3(kThreads), 0, stream, w, x, qkvz,
+        n_tokens, m, k, nullptr, nullptr, nullptr, conv_w, convolved,
+        AttentionProjectionOutput{}, checkpoints, 0, 0, lora);
+  } else {
+    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 2, 8, 1, 2, false, true>),
+                       dim3(token_tiles, qkv_tiles), dim3(kThreads), 0, stream,
+                       w, x, qkvz, n_tokens, m, k, nullptr, nullptr, nullptr,
+                       conv_w, convolved, AttentionProjectionOutput{},
+                       checkpoints);
+  }
   if (z_stream != nullptr) {
     // Start after the QKV tiles: both GEMMs are compute bound, the
     // recurrence that follows them is not. If the fork cannot be ordered,
@@ -9363,11 +9659,21 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
     if (hipEventRecord(z_start, stream) != hipSuccess ||
         hipStreamWaitEvent(z_stream, z_start, 0) != hipSuccess)
       z_stream = stream;
-    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 2, 8, 1, 2, false, true>),
-                       dim3(token_tiles, m / 256 - qkv_tiles), dim3(kThreads),
-                       0, z_stream, w, x, qkvz, n_tokens, m, k, nullptr,
-                       nullptr, nullptr, conv_w, convolved,
-                       AttentionProjectionOutput{}, checkpoints, 0, qkv_tiles);
+    if (lora.count != 0) {
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<256, 128, 2, 8, 1, 2, false, true, false, false,
+                              false, false, false, true>),
+          dim3(token_tiles, m / 256 - qkv_tiles), dim3(kThreads), 0, z_stream,
+          w, x, qkvz, n_tokens, m, k, nullptr, nullptr, nullptr, conv_w,
+          convolved, AttentionProjectionOutput{}, checkpoints, 0, qkv_tiles,
+          lora);
+    } else {
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<256, 128, 2, 8, 1, 2, false, true>),
+          dim3(token_tiles, m / 256 - qkv_tiles), dim3(kThreads), 0, z_stream,
+          w, x, qkvz, n_tokens, m, k, nullptr, nullptr, nullptr, conv_w,
+          convolved, AttentionProjectionOutput{}, checkpoints, 0, qkv_tiles);
+    }
   }
   hipLaunchKernelGGL(
       SsmConvBoundaryKernel,

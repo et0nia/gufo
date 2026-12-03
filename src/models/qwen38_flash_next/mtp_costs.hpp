@@ -54,6 +54,21 @@ inline constexpr float kMtpSampledSubsetMilliseconds[3][8] = {
     {35.2F, 42.9F, 48.9F, 55.1F, 60.9F, 66.5F, 74.4F, 81.5F},
 };
 
+// T=2 Looped (64 effective layers) C1 curves, gfx1151, Flash-Next Q4 target /
+// Q8 MTP / sliderforthewin T=2 adapter, measured with
+// qwen38_flash_next_gpu_probe --cost-audit 1 [--sampled-head].
+inline constexpr float kMtpLoopedCycleMilliseconds[3][8] = {
+    {43.2F, 53.4F, 62.9F, 74.3F, 84.2F, 93.3F, 103.0F, 110.9F},
+    {44.3F, 55.9F, 66.5F, 76.1F, 84.9F, 95.0F, 103.7F, 113.1F},
+    {44.9F, 55.4F, 65.1F, 75.2F, 85.6F, 94.7F, 105.6F, 113.5F},
+};
+
+inline constexpr float kMtpLoopedSampledSubsetMilliseconds[3][8] = {
+    {43.2F, 51.1F, 58.6F, 67.5F, 75.2F, 82.1F, 89.2F, 94.9F},
+    {44.3F, 53.6F, 62.0F, 69.3F, 76.4F, 84.1F, 90.6F, 97.8F},
+    {44.6F, 53.0F, 61.3F, 68.6F, 76.5F, 84.4F, 92.0F, 98.1F},
+};
+
 // Seeded sampled policy uses fixed configured capacity for reproducibility;
 // greedy batch policy uses these curves to bootstrap each physical occupancy,
 // and a greedy or unseeded sampled request uses the row for the requests
@@ -62,7 +77,7 @@ inline constexpr float kMtpSampledSubsetMilliseconds[3][8] = {
 // interpolate, then extrapolate the measured QSA slope to the native limit.
 [[nodiscard]] inline std::array<float, 8> MtpCycleCosts(
     std::uint32_t context, std::uint32_t concurrency,
-    bool sampled_subset = false) noexcept {
+    bool sampled_subset = false, bool looped = false) noexcept {
   const auto cohort = concurrency <= 1   ? 0
                       : concurrency <= 2 ? 1
                       : concurrency <= 4 ? 2
@@ -73,12 +88,20 @@ inline constexpr float kMtpSampledSubsetMilliseconds[3][8] = {
       interval == 0
           ? static_cast<float>(context) / 4096.0F
           : static_cast<float>(std::min(context, 262144U) - 4096) / 28672.0F;
-  const auto* low_row = sampled_subset && cohort == 0
-                            ? kMtpSampledSubsetMilliseconds[interval]
-                            : kMtpCycleMilliseconds[interval][cohort];
-  const auto* high_row = sampled_subset && cohort == 0
-                             ? kMtpSampledSubsetMilliseconds[interval + 1]
-                             : kMtpCycleMilliseconds[interval + 1][cohort];
+  const auto* low_row =
+      cohort == 0 && looped
+          ? (sampled_subset ? kMtpLoopedSampledSubsetMilliseconds[interval]
+                            : kMtpLoopedCycleMilliseconds[interval])
+          : (sampled_subset && cohort == 0
+                 ? kMtpSampledSubsetMilliseconds[interval]
+                 : kMtpCycleMilliseconds[interval][cohort]);
+  const auto* high_row =
+      cohort == 0 && looped
+          ? (sampled_subset ? kMtpLoopedSampledSubsetMilliseconds[interval + 1]
+                            : kMtpLoopedCycleMilliseconds[interval + 1])
+          : (sampled_subset && cohort == 0
+                 ? kMtpSampledSubsetMilliseconds[interval + 1]
+                 : kMtpCycleMilliseconds[interval + 1][cohort]);
   std::array<float, 8> costs{};
   for (std::size_t i = 0; i < costs.size(); ++i) {
     const auto low = low_row[i];

@@ -94,6 +94,7 @@ int main(int argc, char** argv) {
   std::uint32_t every_pass_rows = 0;  ///< --logit-rows: rows kept per pass
   std::string nll_path;
   std::string mtp_path;
+  std::string loop_adapter_path;
   std::string decode_text;
   std::string decode_ids_path;
   bool decode = false;
@@ -115,6 +116,8 @@ int main(int argc, char** argv) {
       model_path = next();
     } else if (arg == "--mtp-model") {
       mtp_path = next();
+    } else if (arg == "--loop-adapter") {
+      loop_adapter_path = next();
     } else if (arg == "--mtp-audit") {
       mtp_audit = true;
     } else if (arg == "--sampled-head") {
@@ -307,6 +310,11 @@ int main(int argc, char** argv) {
       mtp_reader.get(), &error);
   if (!device) {
     std::fprintf(stderr, "upload failed: %s\n", error.c_str());
+    return 1;
+  }
+  if (!loop_adapter_path.empty() &&
+      !device->EnableLoop(loop_adapter_path, &error)) {
+    std::fprintf(stderr, "loop adapter failed: %s\n", error.c_str());
     return 1;
   }
   if (sampled_head) {

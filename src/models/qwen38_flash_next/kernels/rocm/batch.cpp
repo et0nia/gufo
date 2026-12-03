@@ -871,8 +871,9 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
   const auto& c = config();
   const Scratch base = s_;
   if (!DenseBatch(l.router, x, base.router, rows, error) ||
-      (l.loop && !LoopAdd(l.loop->router, x, base.router, rows,
-                          c.num_experts + 1, loop_work_, blas_, error)))
+      (l.loop &&
+       !LoopAdd(l.loop->router, x, base.router, rows, c.num_experts + 1,
+                loop_work_, blas_, stream_, error)))
     return false;
   RouterTopK(base.router, c.num_experts + 1, base.ids, base.weights, rows,
              c.num_experts, c.num_experts_used, stream_);
@@ -1374,9 +1375,10 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                       error)) {
         return false;
       }
-      if (l.loop && !LoopAdd(l.linear ? l.loop->linear_out : l.loop->attn_out,
-                             l.linear ? base.gdn_out : base.ctx, base.block_out,
-                             rows, c.hidden_size, loop_work_, blas_, error))
+      if (l.loop &&
+          !LoopAdd(l.linear ? l.loop->linear_out : l.loop->attn_out,
+                   l.linear ? base.gdn_out : base.ctx, base.block_out, rows,
+                   c.hidden_size, loop_work_, blas_, stream_, error))
         return false;
       // This immediate combine/mix pair has no intervening residual reader.
       // Reuse the scalar route's existing exact fused decode implementation;

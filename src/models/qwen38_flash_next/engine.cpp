@@ -424,7 +424,8 @@ Session::Session(std::shared_ptr<Model> model,
     : model_(std::move(model)),
       session_(std::move(session)),
       draft_length_(model_->options_.max_draft_tokens,
-                    model_->DecodeConcurrency()),
+                    model_->DecodeConcurrency(),
+                    !model_->options_.loop_adapter_path.empty()),
       draft_vocab_(speculative::kDraftVocabExtraRows -
                    model_->draft_specials_) {
   logits_.resize(model_->VocabSize());
