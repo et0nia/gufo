@@ -12,9 +12,9 @@
 #include <string>
 #include <vector>
 
+#include "gufo/ext/platform/mapped_file.hpp"
+#include "gufo/ext/safetensors.hpp"
 #include "qfn_mmq.h"
-#include "src/core/platform/mapped_file.hpp"
-#include "src/core/safetensors.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/loop_adapter.hpp"
 

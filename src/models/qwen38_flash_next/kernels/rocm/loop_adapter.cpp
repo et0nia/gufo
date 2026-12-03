@@ -8,10 +8,10 @@
 #include <stdexcept>
 #include <unordered_map>
 
-#include "src/core/crypto/sha256.hpp"
-#include "src/core/json.hpp"
-#include "src/core/platform/mapped_file.hpp"
-#include "src/core/safetensors.hpp"
+#include "gufo/ext/json.hpp"
+#include "gufo/ext/platform/mapped_file.hpp"
+#include "gufo/ext/safetensors.hpp"
+#include "gufo/ext/sha256.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
 namespace {
