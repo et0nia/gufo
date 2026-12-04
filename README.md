@@ -1,3 +1,26 @@
+> [!NOTE]
+> This is a fork of [gufo-org/gufo](https://github.com/gufo-org/gufo) (based on `v0.39.0`) that adds T=2 recurrent-depth loop adapter support (`--loop-adapter`) for [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next.md#looped-t2-adapter) on AMD Strix Halo (`gfx1151`).
+>
+> Tested models:
+> - **GGUF:** [unsloth/Qwen3.8-Flash-Next-GGUF (UD-Q4_K_XL)](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-Q4_K_XL)
+> - **Adapter:** [sliderforthewin/Looped-Qwen3.8-Flash-Next](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next)
+>
+> Matched `gufo bench -d 0,4096 -p 2048 -n 128 -r 2` on Strix Halo (`gfx1151`, shared Q8_0 MTP for MTP rows, tok/s):
+>
+> | Mode | Depth | T=1 pp | T=1 tg | T=2 pp | T=2 tg |
+> | --- | ---: | ---: | ---: | ---: | ---: |
+> | AR | 0 | 1,857.98 | 31.60 | 1,285.68 | 22.15 |
+> | AR | 4,096 | 1,648.24 | 30.99 | 1,161.85 | 21.65 |
+> | MTP | 0 | 1,781.79 | 55.84 | 1,243.08 | 46.38 |
+> | MTP | 4,096 | 1,577.93 | 62.19 | 1,128.58 | 38.81 |
+>
+> ```sh
+> gufo serve llm --model flash-next-q4 \
+>   --loop-adapter /path/to/loop_adapter.safetensors
+> ```
+>
+> See [Qwen3.8 Flash-Next: Looped T=2 adapter](docs/models/qwen3.8-flash-next.md#looped-t2-adapter) for file requirements, MTP usage, and supported commands.
+
 # Gufo: The ***Open Source*** Strix Halo AI engine
 
 <p align="center">

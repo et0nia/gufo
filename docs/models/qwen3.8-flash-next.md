@@ -47,6 +47,27 @@ object in a response reports copies as `lookup_n` and `lookup_n_accepted`.
 With greedy decoding, MTP produces exactly the AR output. With sampling, both
 modes follow the same distribution, but the same seed gives different text.
 
+## Looped T=2 adapter
+
+Pass `--loop-adapter PATH` to load a T=2 recurrent-depth `.safetensors`
+checkpoint on `gfx1151`. The adapter repeats physical layers 16–31 once, running
+64 effective layers instead of 48. A matching `.json` configuration file with
+the same stem (`version: 3`, `arch: "qwen4_exp"`, `mode: "gated_workspace"`)
+must sit beside the `.safetensors` file.
+
+`--loop-adapter` works with `gufo serve llm`, `gufo prompt`, and `gufo bench` in
+both AR and MTP modes:
+
+```sh
+gufo serve llm --model flash-next-q4 --speculative mtp \
+  --mtp-model "$MTP" --loop-adapter /path/to/loop_adapter.safetensors \
+  --sessions 2 --context 32768
+gufo prompt --model flash-next-q4 \
+  --loop-adapter /path/to/loop_adapter.safetensors -p "Say something"
+gufo bench --model /path/to/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf \
+  --loop-adapter /path/to/loop_adapter.safetensors -p 2048 -n 128
+```
+
 ## Thinking
 
 Thinking is on by default, with `xhigh` effort, and earlier reasoning is kept
