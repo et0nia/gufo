@@ -1,18 +1,24 @@
 > [!NOTE]
 > This fork of [gufo-org/gufo](https://github.com/gufo-org/gufo) adds T=2 recurrent-depth loop adapters (`--loop-adapter`) to `v0.40.0` for [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next.md#looped-t2-adapter) on AMD Strix Halo (`gfx1151`). The adapter works with AR, MTP and DFlash2.
 >
-> Tested models:
-> - **GGUF:** [unsloth/Qwen3.8-Flash-Next-GGUF (UD-Q4_K_XL)](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-Q4_K_XL)
-> - **Adapter:** [sliderforthewin/Looped-Qwen3.8-Flash-Next](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next)
+> Benchmark configuration
 >
-> Measurements from the v0.39.0 fork, using `gufo bench -d 0,4096 -p 2048 -n 128 -r 2` on Strix Halo (`gfx1151`, shared Q8_0 MTP for MTP rows, tok/s).
+> - **Target quantization** [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-Q4_K_XL).
+> - **T=2 adapter** [sliderforthewin/Looped-Qwen3.8-Flash-Next](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next)
+> - **Draft models** Shared Q8_0 MTP and [incoai DFlash2 Q4_K_M](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF).
 >
-> | Mode | Depth | T=1 pp | T=1 tg | T=2 pp | T=2 tg |
+> Measured December 5, 2026 on Strix Halo (`gfx1151`, balanced power profile) with the v0.40.0 fork at `d5ffbeb`. `gufo bench -d 0,4096 -p 2048 -n 128 -r 2` times prompt processing (pp) and greedy generation (tg) separately. At depth 0, generation starts from a 16-token prefix. Rates are the mean ± sample standard deviation in tok/s. T=1 uses the base model and T=2 adds the loop adapter.
+>
+> | Mode | Prefix depth (tokens) | T=1 pp | T=1 tg | T=2 pp | T=2 tg |
 > | --- | ---: | ---: | ---: | ---: | ---: |
-> | AR | 0 | 1,857.98 | 31.60 | 1,285.68 | 22.15 |
-> | AR | 4,096 | 1,648.24 | 30.99 | 1,161.85 | 21.65 |
-> | MTP | 0 | 1,781.79 | 55.84 | 1,243.08 | 46.38 |
-> | MTP | 4,096 | 1,577.93 | 62.19 | 1,128.58 | 38.81 |
+> | AR | 0 | 1,859.31 ± 1.28 | 31.56 ± 0.58 | 1,279.92 ± 36.05 | 22.61 ± 0.42 |
+> | AR | 4,096 | 1,644.77 ± 2.74 | 30.92 ± 0.41 | 1,161.88 ± 1.60 | 21.70 ± 0.19 |
+> | MTP | 0 | 1,768.38 ± 10.91 | 54.94 ± 0.61 | 1,237.72 ± 41.52 | 46.02 ± 0.68 |
+> | MTP | 4,096 | 1,570.93 ± 0.14 | 61.41 ± 0.58 | 1,129.77 ± 0.32 | 38.37 ± 0.11 |
+> | DFlash2 | 0 | 1,813.20 ± 2.81 | 56.23 ± 0.57 | 1,261.79 ± 49.37 | 44.08 ± 0.90 |
+> | DFlash2 | 4,096 | 1,569.16 ± 1.23 | 58.58 ± 0.32 | 1,136.53 ± 1.57 | 40.98 ± 0.16 |
+>
+> The T=2 DFlash2 cells at depth 4,096 use five repetitions (`-d 4096 -r 5`). MTP and DFlash2 produced the same 128 tokens as AR at each matching T and depth.
 >
 > ```sh
 > gufo serve llm --model flash-next-q4 \
