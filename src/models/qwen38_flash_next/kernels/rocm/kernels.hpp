@@ -70,7 +70,7 @@ struct GdnChainWords {
 };
 /// The chains of every linear-attention layer (ApplyGdnChains).
 struct GdnChainLayers {
-  static constexpr int kMax = 40;
+  static constexpr int kMax = 48;
   float* state[kMax]{};
   const float* ring[kMax]{};
   int count{0};
@@ -236,6 +236,15 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
                   std::uint32_t streams, float eps, hipStream_t stream,
                   float* defer_w = nullptr, float* inject_out = nullptr,
                   const float* inject_w = nullptr);
+/// Standalone grouped RMSNorm of `res` into F16 `xn` and tiled Q8 `xn_q8`
+/// with HcCombineF16's exact rounding, for layers whose residual was updated
+/// outside HcCombine (Looped layers 32..47 in prefill). Optional `inject_w`
+/// also writes inject partials into `inject_out` as HcCombineF16 does.
+bool RmsNormF16Q8Tiled(const float* res, const float* gamma, __half* xn,
+                       void* xn_q8, std::uint32_t n_tokens,
+                       std::uint32_t hidden, std::uint32_t streams, float eps,
+                       hipStream_t stream, float* inject_out = nullptr,
+                       const float* inject_w = nullptr);
 /// Applies the residual update a deferring HcCombineF16 left out (four
 /// streams), with the same arithmetic.
 void HcApplyDeferred(float* res, const float* block_out, const float* w,
@@ -320,6 +329,20 @@ void W8A8GemmWave64(const void* w, const void* x_tiled, float* out,
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
                    std::uint32_t n_tokens, hipStream_t stream);
 
+/// Optional rank-16 FP32 LoRA up-projection fused into DenseF16GEMMKernel
+/// before its output/conv/attention epilogue. Stacked projections split on
+/// 256-row tile boundaries so one segment covers an entire row tile.
+struct LoraSegment {
+  const float* b_t = nullptr;  ///< [16, seg_rows] row-major FP32
+  const float* low = nullptr;  ///< [batch, 16] row-major FP32
+  std::uint32_t row_end = 0;   ///< exclusive global row end
+};
+
+struct LoraEpilogue {
+  LoraSegment seg[3] = {};
+  std::uint32_t count = 0;
+};
+
 /// Stacked Q8_0 QKV projection [13312,2560], head normalization and RoPE.
 /// Writes Q/gates in F32 and K/V caches in F16, preserving separate rounding.
 /// Fixed geometry: 24 query heads, two KV heads, 256 dimensions, 64 rotary.
@@ -332,7 +355,7 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       std::uint32_t n_tokens, const std::uint32_t* position,
                       float theta, float eps, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope = nullptr,
-                      const YarnRope& yarn = {});
+                      const YarnRope& yarn = {}, LoraEpilogue lora = {});
 
 /// Exact Q8_0 HC up projection and F16-input mixer for the Flash Next
 /// 2560-hidden, rank-320 geometry. Returns false below 96 tokens or for other
@@ -351,7 +374,7 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
 /// by the wide SSM output projection (batch >= 1024, m=2560, k=6144).
 bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
                   std::size_t m, std::size_t k, hipStream_t stream,
-                  std::size_t input_stride = 0);
+                  std::size_t input_stride = 0, LoraEpilogue lora = {});
 /// BF16 weight rows [m][k] times BF16 activation rows [batch][k] with one
 /// F32 K16 chain per output, in K order for every token: a row's result does
 /// not depend on its position in the batch (BlasLt::Gemm). out is [batch][m].
@@ -385,7 +408,7 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      std::uint32_t channels, std::uint32_t kernel,
                      hipStream_t stream, PassCheckpoints checkpoints = {},
                      hipStream_t z_stream = nullptr,
-                     hipEvent_t z_start = nullptr);
+                     hipEvent_t z_start = nullptr, LoraEpilogue lora = {});
 
 /// Routed expert GEMMs. RoutedCompact sorts the (token, slot) assignments
 /// by expert into `rows_token`/`rows_slot` (RoutedCompactRows(slots,

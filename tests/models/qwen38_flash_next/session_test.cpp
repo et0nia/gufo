@@ -2086,7 +2086,105 @@ void CheckPreallocatedStateClaim(const std::shared_ptr<qfn::Model>& model) {
   }
 }
 
+void CheckLoopedDraft(const std::shared_ptr<qfn::Model>& model) {
+  std::string error;
+  Require(model->config().num_layers == 64 && !model->LoopIdentity().empty(),
+          "T=2 model did not load");
+  constexpr auto ar_mode = gufo::core::SessionMode::kAutoregressive;
+  constexpr auto draft_mode = gufo::core::SessionMode::kSpeculative;
+  const auto prefix = model->Tokenize(
+      "Explain how a database recovers an interrupted transaction, with a "
+      "short numerical example.");
+  auto ar = model->CreateSession(ar_mode, 256, &error);
+  auto draft = model->CreateSession(draft_mode, 256, &error);
+  Require(ar && draft, error);
+  Require(ar->Sync(prefix, &error) && draft->Sync(prefix, &error), error);
+  const sampling::SamplingConfig config{.temperature = 0.0F};
+  const std::vector<sampling::TokenId> history(prefix.begin(), prefix.end());
+  sampling::SamplerState sa(config, history), sm(config, history);
+  unsigned seen = 0;
+  std::uint64_t proposed = 0, accepted = 0;
+  for (unsigned goal : {24u, 48u}) {
+    while (seen < goal) {
+      qfn::Session::DecodeResult block;
+      Require(draft->DecodeStep(goal - seen, sm, &block, &error, false), error);
+      Require(!block.tokens.empty(), "empty draft verification step");
+      for (const auto token : block.tokens) {
+        qfn::Session::DecodeResult one;
+        Require(ar->DecodeStep(1, sa, &one, &error, false), error);
+        Require(one.tokens.size() == 1 && one.tokens[0] == token,
+                "T=2 draft verification diverged from greedy target at token " +
+                    std::to_string(seen));
+        ++seen;
+      }
+    }
+    const auto stats = draft->Statistics();
+    Require(stats.drafted > stats.lookup, "no neural drafts in this segment");
+    proposed += stats.drafted - stats.lookup;
+    accepted += stats.accepted - stats.lookup_accepted;
+    if (goal == 24) {
+      const auto snap = draft->SaveSnapshot(&error);
+      Require(snap != nullptr, error);
+      auto bytes = snap->bytes();
+      draft.reset();
+      draft = model->CreateSession(draft_mode, 256, &error);
+      Require(draft && draft->RestoreSnapshot(bytes, &error), error);
+    }
+  }
+  Require(accepted > 0 && accepted < proposed,
+          "expected both accepted and rejected neural drafts");
+  std::cout << "T=2 greedy AR/" << (model->HasDflash2() ? "DFlash2" : "MTP")
+            << " matched " << seen << " tokens with " << accepted << "/"
+            << proposed
+            << " neural drafts accepted and serialized snapshot restore\n";
+}
+
+void CheckLoopedCopy(const std::shared_ptr<qfn::Model>& model) {
+  namespace qt = gufo::tokenization;
+  std::string text;
+  for (int i = 0; i < 40; ++i)
+    text += "Across the river the red boat passes the old stone bridge. ";
+  text += "\n\nRepeat the passage above word for word, from the beginning.";
+  const std::array messages{qt::ChatMessage{qt::ChatRole::kUser, text}};
+  std::string error;
+  const auto encoded = qt::QwenChatTemplate::RenderAndTokenize(
+      model->tokenizer(), messages, {.enable_thinking = false}, &error);
+  Require(encoded.has_value(), error);
+  const std::vector<std::int32_t> prompt(encoded->begin(), encoded->end());
+  auto ar = model->CreateSession(gufo::core::SessionMode::kAutoregressive, 1024,
+                                 &error);
+  auto mtp =
+      model->CreateSession(gufo::core::SessionMode::kSpeculative, 1024, &error);
+  Require(ar && mtp && ar->Sync(prompt, &error) && mtp->Sync(prompt, &error),
+          error);
+  const sampling::SamplingConfig config{.temperature = 0.0F};
+  sampling::SamplerState sa(config, *encoded), sm(config, *encoded);
+  std::size_t seen = 0, widest = 0;
+  while (seen < 128) {
+    qfn::Session::DecodeResult block;
+    Require(mtp->DecodeStep(128 - seen, sm, &block, &error, false), error);
+    Require(!block.tokens.empty(), "empty T=2 copy verification");
+    widest = std::max(widest, block.tokens.size());
+    for (const auto token : block.tokens) {
+      qfn::Session::DecodeResult one;
+      Require(ar->DecodeStep(1, sa, &one, &error, false), error);
+      Require(one.tokens.size() == 1 && one.tokens.front() == token,
+              "T=2 wide copy diverged from greedy target at token " +
+                  std::to_string(seen));
+      ++seen;
+    }
+  }
+  Require(widest > 8 && mtp->Statistics().lookup_accepted > 0,
+          "T=2 copy did not exercise wide verification");
+  std::cout << "T=2 copy matched " << seen << " greedy tokens, widest accepted "
+            << widest << " rows\n";
+}
+
 int main(int argc, char** argv) {
+  const bool loop_only =
+      argc == 7 && std::string_view(argv[5]) == "--loop-adapter";
+  const bool loop_dflash =
+      loop_only && std::string_view(argv[3]) == "--dflash-model";
   const bool logprobs_only =
       argc == 6 && std::string_view(argv[5]) == "--logprobs-only";
   const bool lookup_only =
@@ -2105,14 +2203,16 @@ int main(int argc, char** argv) {
   const bool eos_only = argc == 6 && std::string_view(argv[5]) == "--eos-only";
   if ((argc != 5 && !batch_only && !prefill_only && !sampling_only &&
        !cache_only && !eos_only && !execution_only && !lookup_only &&
-       !logprobs_only) ||
+       !logprobs_only && !loop_only) ||
       std::string_view(argv[1]) != "--model" ||
-      std::string_view(argv[3]) != "--mtp-model") {
+      (!loop_dflash && std::string_view(argv[3]) != "--mtp-model")) {
     std::cerr
         << "Usage: session_test --model FIRST.gguf --mtp-model MTP.gguf "
            "[--batch-only | --prefill-only | --sampling-only | "
            "--cache-only | --eos-only | --lookup-only | --logprobs-only | "
-           "--execution-only TOKENS]\n";
+           "--execution-only TOKENS | --loop-adapter PATH]\n"
+           "       session_test --model FIRST.gguf --dflash-model DFLASH.gguf "
+           "--loop-adapter PATH\n";
     return 77;
   }
   if (execution_only) {
@@ -2129,12 +2229,21 @@ int main(int argc, char** argv) {
     std::string error;
     auto model = qfn::Model::Load(
         argv[2],
-        {.max_context = execution_only ? execution_tokens + 16 : 6145,
-         .mtp_model_path = argv[4],
+        {.max_context = loop_only        ? 1024u
+                        : execution_only ? execution_tokens + 16
+                                         : 6145u,
+         .mtp_model_path = loop_dflash ? "" : argv[4],
+         .dflash_model_path = loop_dflash ? argv[4] : "",
          .max_draft_tokens = 7,
-         .decode_concurrency = 8},
+         .decode_concurrency = loop_only ? 1u : 8u,
+         .loop_adapter_path = loop_only ? argv[6] : ""},
         &error);
     Require(model != nullptr, error);
+    if (loop_only) {
+      CheckLoopedDraft(model);
+      CheckLoopedCopy(model);
+      return 0;
+    }
     CheckPreallocatedStateClaim(model);
     if (logprobs_only) {
       CheckLogprobs(model);

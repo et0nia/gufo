@@ -95,6 +95,17 @@
   ],
   "options": [
     {
+      "name": "--loop-adapter",
+      "type": "path",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": ["flash-next-q4"],
+      "help": "T=2 recurrent-depth safetensors checkpoint for Flash-Next"
+    },
+    {
       "name": "--mtp-model",
       "type": "path",
       "commands": [

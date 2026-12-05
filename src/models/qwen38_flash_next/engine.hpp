@@ -67,6 +67,7 @@ struct ModelOptions {
   /// artifact's own setting, which is always off: no GGUF metadata key sets
   /// it today.
   std::optional<RopeScaling> rope_scaling{};
+  std::string loop_adapter_path{};
 };
 
 class Session;
@@ -141,6 +142,7 @@ public:
   /// Cache identity the weight source reports; empty for GGUF artifacts,
   /// whose callers hash the reader.
   [[nodiscard]] std::string ArtifactIdentity() const;
+  [[nodiscard]] std::string LoopIdentity() const;
   /// WeightSource::DraftIdentity: the bound MTP block's cache identity.
   [[nodiscard]] std::string DraftIdentity() const;
   [[nodiscard]] const Config& config() const noexcept;

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "src/models/qwen38_flash_next/kernels/rocm/loop_adapter.hpp"
 #include "src/models/qwen38_flash_next/primitives.hpp"
 #include "src/models/qwen38_flash_next/weights.hpp"
 
@@ -54,6 +55,7 @@ struct DeviceMixer {
 
 struct DeviceLayer {
   bool linear{false};
+  const LoopLayer* loop{};
   DeviceMixer hc_attn;
   DeviceMixer hc_ffn;
 
@@ -125,6 +127,8 @@ public:
       std::string* error_msg = nullptr);
 
   const Config& config() const noexcept { return config_; }
+  bool EnableLoop(const std::string& path, std::string* error);
+  const LoopAdapter* loop() const noexcept { return loop_.get(); }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
   const DeviceTensor& output() const noexcept { return output_; }
   /// The leading output() rows the MTP draft head scores (see
@@ -195,6 +199,7 @@ private:
       ext::qwen::flash_next::WeightSource* source, std::string* error_msg);
 
   Config config_;
+  std::unique_ptr<LoopAdapter> loop_;
   DeviceTensor token_embd_;
   DeviceTensor output_;
   std::size_t output_bytes_{0};

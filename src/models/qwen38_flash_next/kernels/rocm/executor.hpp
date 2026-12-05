@@ -901,8 +901,13 @@ private:
                      const float* x, float* out, std::uint32_t n_tokens,
                      std::string* error_msg) const;
   /// The shared expert's rows into s_.shexp_out, on stream_.
+  bool AddLoopInputs(const DeviceLayer& layer, const float* x, unsigned rows,
+                     std::string* error) const;
+  bool LoopDenseOutput(const DeviceLayer& layer, const float* x, float* out,
+                       unsigned rows, std::string* error) const;
   bool SharedExpertRows(const DeviceLayer& l, const float* x,
-                        std::uint32_t n_tokens, std::string* error_msg) const;
+                        std::uint32_t n_tokens, std::string* error_msg,
+                        bool batched = false) const;
   /// The MoE epilogue into `out` (MoeExperts' tail): F16 down rows leave it
   /// to the following combine when `out` is s_.block_out.
   void MoeEpilogueRows(float* out, std::uint32_t n_tokens,
@@ -1084,6 +1089,8 @@ private:
   mutable bool capturing_{false};
   hipEvent_t counts_ready_{nullptr};
   hipblasHandle_t blas_{nullptr};
+  float* loop_work_{};
+  float* loop_side_work_{};
   std::unique_ptr<BlasLt> blaslt_;
 
   // Scratch, sized for max_batch tokens. Names follow reference.cpp.
@@ -1100,6 +1107,8 @@ private:
     void* ctx_q8_1;  ///< by the attention output gate (attn_out's input)
     void* x_q8t;     ///< tiled Q8 activations of a wide batch (W8A8 route)
     float* res;
+    float* loop_anchor{};
+    float* loop_prev{};
     float* xn;
     __half* xn_half;  ///< xn as F16 on the F16 mixer input route
     void* xn_q8t;     ///< xn as tiled Q8 for the W8A8 mixer down projection

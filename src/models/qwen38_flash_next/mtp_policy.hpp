@@ -54,9 +54,11 @@ struct MtpLengthState {
 class MtpLengthController {
 public:
   explicit MtpLengthController(std::uint32_t limit,
-                               std::uint32_t concurrency = 1)
+                               std::uint32_t concurrency = 1,
+                               bool looped = false)
       : limit_(std::clamp(limit, 1U, kMaxMtpDraftTokens)),
-        concurrency_(std::clamp(concurrency, 1U, 8U)) {
+        concurrency_(std::clamp(concurrency, 1U, 8U)),
+        looped_(looped) {
     Reset();
   }
 
@@ -176,8 +178,9 @@ private:
                                          std::uint32_t context,
                                          std::uint32_t concurrency,
                                          bool sampled_subset) const noexcept {
-    const auto costs = MtpCycleCosts(
-        context, concurrency == 0 ? concurrency_ : concurrency, sampled_subset);
+    const auto costs =
+        MtpCycleCosts(context, concurrency == 0 ? concurrency_ : concurrency,
+                      sampled_subset, looped_);
     float survival = 1.0F;
     float expected_tokens = 1.0F;  // The sampled target anchor.
     float best_score = 1.0F;       // Ordinary target decoding.
@@ -202,6 +205,7 @@ private:
 
   std::uint32_t limit_;
   std::uint32_t concurrency_;
+  bool looped_{false};
   MtpLengthState state_{};
 };
 

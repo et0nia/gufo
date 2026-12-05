@@ -81,6 +81,7 @@ gufo_extension_target(
     continuation_adapter.cpp
     kernels/rocm/blaslt.cpp
     kernels/rocm/device_model.cpp
+    kernels/rocm/loop_adapter.cpp
     kernels/rocm/executor.cpp
     kernels/rocm/batch.cpp
     kernels/rocm/stages.cpp
@@ -107,9 +108,12 @@ if(TARGET gufo_qwen38_flash_next_hip)
     SOURCES
       kernels/rocm/kernels.hip.cpp
       kernels/rocm/draft_head.hip.cpp
+      kernels/rocm/loop_adapter.hip.cpp
       kernels/rocm/w8a8_wave64.hip
       kernels/rocm/dflash2.hip
   )
+  set_source_files_properties(${QFN_ROCM_DIR}/loop_adapter.hip.cpp
+    PROPERTIES COMPILE_OPTIONS "${GUFO_CLANG_OPTION}-fno-fast-math")
   set_source_files_properties(${QFN_ROCM_DIR}/w8a8_wave64.hip
     PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
   # The draft head quantizer keeps ggml's IEEE single-precision rounding.

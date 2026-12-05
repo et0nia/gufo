@@ -7,12 +7,16 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "gufo/ext/platform/mapped_file.hpp"
+#include "gufo/ext/safetensors.hpp"
 #include "qfn_mmq.h"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/loop_adapter.hpp"
 
 namespace q = gufo::models::qwen38_flash_next::rocm;
 namespace {
@@ -570,6 +574,474 @@ void CheckFusedDecodeMixer(std::uint32_t tokens, bool with_inject,
             << (with_moe ? " and the MoE epilogue" : "") << "\n";
 }
 
+void CheckLoopAdapter(const std::string& path) {
+  constexpr int width = kHidden * kStreams;
+  auto file = gufo::platform::ReadOnlyMappedFile::Open(path);
+  if (!file.valid())
+    throw std::runtime_error("cannot read test checkpoint");
+  auto header = gufo::safetensors::Parse(
+      std::as_bytes(std::span(file.data(), file.size())));
+  std::map<std::string, std::vector<float>> weights;
+  for (const auto& t : header.tensors) {
+    if (t.dtype != gufo::safetensors::Dtype::kF32)
+      continue;
+    auto& values = weights[t.name];
+    values.resize((t.end - t.begin) / sizeof(float));
+    std::memcpy(values.data(), file.data() + header.payload_offset + t.begin,
+                t.end - t.begin);
+  }
+  const auto weight = [&](const std::string& name) {
+    return weights.at(name).data();
+  };
+  const auto matvec = [](const float* matrix, const std::vector<float>& x,
+                         int out) {
+    std::vector<float> result(out);
+    for (int i = 0; i < out; ++i) {
+      double sum = 0;
+      for (std::size_t j = 0; j < x.size(); ++j)
+        sum += double(matrix[i * x.size() + j]) * x[j];
+      result[i] = static_cast<float>(sum);
+    }
+    return result;
+  };
+  const auto check = [](const auto& expect, const auto& got,
+                        const char* what = "loop") {
+    float scale = 0, error = 0;
+    for (std::size_t i = 0; i < expect.size(); ++i) {
+      if (!std::isfinite(got[i]))
+        throw std::runtime_error(std::string("nonfinite ") + what + " output");
+      scale = std::max(scale, std::abs(expect[i]));
+      error = std::max(error, std::abs(expect[i] - got[i]));
+    }
+    if (!(scale > 1e-8F && error <= 5e-5F * scale + 1e-9F))
+      throw std::runtime_error(
+          std::string(what) + " FP32 reference mismatch: " +
+          std::to_string(error) + " (scale " + std::to_string(scale) + ")");
+  };
+  auto anchor = MakeValues(width, 523, 0.7F);
+  auto prev = MakeValues(width, 752, 0.3F);
+  const auto rms = [](const auto& x, int group) {
+    double sum = 0;
+    for (unsigned j = 0; j < kHidden; ++j) {
+      const float v = x[group * kHidden + j];
+      sum += double(v) * v;
+    }
+    return static_cast<float>(std::sqrt(sum / kHidden + 1e-6));
+  };
+  std::vector<float> cat(2 * width), msg(width), expected(width);
+  const std::string entry = "workspace_entry.";
+  const std::string mixer = "core_steps.0.mixer.";
+  for (unsigned g = 0; g < kStreams; ++g) {
+    const float ra = rms(anchor, g), rp = rms(prev, g);
+    for (unsigned i = g * kHidden; i < (g + 1) * kHidden; ++i) {
+      cat[i] = prev[i] / rp * weight(entry + "norm_s.weight")[i];
+      cat[width + i] = anchor[i] / ra * weight(entry + "norm_a.weight")[i];
+      msg[i] = prev[i] / rp * weight(mixer + "norm.weight")[i];
+      const float gs = weight(entry + "g_state_base")[i] +
+                       weight(entry + "g_state_pass")[i] +
+                       weight(entry + "g_state_rem")[i];
+      expected[i] = anchor[i] + std::tanh(gs) * (cat[i] * ra - anchor[i]);
+    }
+  }
+  const auto we = matvec(weight(entry + "entry_b"),
+                         matvec(weight(entry + "entry_a"), cat, 128), width);
+  const auto mixed = matvec(weight(mixer + "mix_b"),
+                            matvec(weight(mixer + "mix_a"), msg, 128), width);
+  for (int i = 0; i < width; ++i) {
+    expected[i] += we[i] * (weight(entry + "g_mix_base")[i] +
+                            weight(entry + "g_mix_pass")[i] +
+                            weight(entry + "g_mix_rem")[i]);
+    const float dk = weight(mixer + "delta_kappa")[i] +
+                     weight(mixer + "dkappa_pass")[i] +
+                     weight(mixer + "dkappa_rem")[i];
+    const float g = weight(mixer + "gamma")[i] +
+                    weight(mixer + "gamma_pass")[i] +
+                    weight(mixer + "gamma_rem")[i];
+    expected[i] += expected[i] * dk + mixed[i] * g;
+  }
+  auto adapter = q::LoopAdapter::Load(path);
+  HipBuffer<float> res(width), saved(width), last(width),
+      scratch(q::LoopAdapter::kMixerWorkPerRow);
+  hipblasHandle_t blas{};
+  if (hipblasCreate(&blas) != HIPBLAS_STATUS_SUCCESS)
+    throw std::runtime_error("hipBLAS init");
+  struct Release {
+    hipblasHandle_t h;
+    ~Release() { hipblasDestroy(h); }
+  } release{blas};
+  std::string error;
+  Upload(&res, anchor);
+  if (!adapter->Before(16, res.get(), saved.get(), last.get(), 1, scratch.get(),
+                       blas, nullptr, &error))
+    throw std::runtime_error(error);
+  Upload(&res, prev);
+  if (!adapter->Before(32, res.get(), saved.get(), last.get(), 1, scratch.get(),
+                       blas, nullptr, &error))
+    throw std::runtime_error(error);
+  check(expected, Download(&res, width));
+
+  // Compare a corrected GDN projection in HF head order, including the
+  // pass-conditioned rank gate, and a coda projection without that gate.
+  std::vector<float> x(anchor.begin(), anchor.begin() + kHidden);
+  HipBuffer<float> input(kHidden), result(48);
+  Upload(&input, x);
+  for (const int index : {0, 16}) {
+    const std::string p = index == 0
+                              ? "core_steps.0.layer.linear_attn.in_proj_a."
+                              : "coda.0.linear_attn.in_proj_a.";
+    auto low = matvec(weight(p + "lora_a"), x, 16);
+    for (int i = 0; i < 16; ++i)
+      low[i] *= 2 * (index == 0 ? 1 + weight(p + "pass_delta")[i] +
+                                      weight(p + "rem_delta")[i]
+                                : 1);
+    auto hf = matvec(weight(p + "lora_b"), low, 48);
+    std::vector<float> ordered;
+    for (int v = 0; v < 3; ++v)
+      for (int k = 0; k < 16; ++k)
+        ordered.push_back(hf[k * 3 + v]);
+    CheckHip(hipMemset(result.get(), 0, result.bytes()), "clear loop result");
+    if (!q::LoopAdd(adapter->layers[index].alpha, input.get(), result.get(), 1,
+                    48, scratch.get(), blas, nullptr, &error))
+      throw std::runtime_error(error);
+    check(ordered, Download(&result, 48));
+  }
+  // Verify mixer Before(16/32/33) across ragged small and wide row counts.
+  for (const int n_rows : {1, 2, 7, 8, 9, 64, 65, 130}) {
+    const auto a_batch = MakeValues(n_rows * width, 523 + n_rows, 0.7F);
+    const auto p_batch = MakeValues(n_rows * width, 752 + n_rows, 0.3F);
+    HipBuffer<float> d_res(n_rows * width), d_anc(n_rows * width),
+        d_prev(n_rows * width),
+        d_work(n_rows * q::LoopAdapter::kMixerWorkPerRow);
+    Upload(&d_res, a_batch);
+    if (!adapter->Before(16, d_res.get(), d_anc.get(), d_prev.get(), n_rows,
+                         d_work.get(), blas, nullptr, &error))
+      throw std::runtime_error(error);
+    Upload(&d_res, p_batch);
+    if (!adapter->Before(32, d_res.get(), d_anc.get(), d_prev.get(), n_rows,
+                         d_work.get(), blas, nullptr, &error) ||
+        !adapter->Before(33, d_res.get(), d_anc.get(), d_prev.get(), n_rows,
+                         d_work.get(), blas, nullptr, &error))
+      throw std::runtime_error(error);
+    const auto got = Download(&d_res, n_rows * width);
+    const std::string mixer1 = "core_steps.1.mixer.";
+    for (int t = 0; t < n_rows; ++t) {
+      if (n_rows > 65 && t > 2 && t != 15 && t != 16 && t != 31 && t != 32 &&
+          t != 63 && t != 64 && t != 65 && t != 95 && t != 96 && t != 127 &&
+          t != 128 && t != 129)
+        continue;
+      std::vector<float> ta(a_batch.begin() + t * width,
+                            a_batch.begin() + (t + 1) * width);
+      std::vector<float> tp(p_batch.begin() + t * width,
+                            p_batch.begin() + (t + 1) * width);
+      std::vector<float> tcat(2 * width), tmsg0(width), tmsg1(width),
+          texp(width);
+      for (unsigned g = 0; g < kStreams; ++g) {
+        const float ra = rms(ta, g), rp = rms(tp, g);
+        for (unsigned i = g * kHidden; i < (g + 1) * kHidden; ++i) {
+          tcat[i] = tp[i] / rp * weight(entry + "norm_s.weight")[i];
+          tcat[width + i] = ta[i] / ra * weight(entry + "norm_a.weight")[i];
+          tmsg0[i] = tp[i] / rp * weight(mixer + "norm.weight")[i];
+          tmsg1[i] = tp[i] / rp * weight(mixer1 + "norm.weight")[i];
+          const float gs = weight(entry + "g_state_base")[i] +
+                           weight(entry + "g_state_pass")[i] +
+                           weight(entry + "g_state_rem")[i];
+          texp[i] = ta[i] + std::tanh(gs) * (tcat[i] * ra - ta[i]);
+        }
+      }
+      const auto we_t =
+          matvec(weight(entry + "entry_b"),
+                 matvec(weight(entry + "entry_a"), tcat, 128), width);
+      const auto m0_t =
+          matvec(weight(mixer + "mix_b"),
+                 matvec(weight(mixer + "mix_a"), tmsg0, 128), width);
+      const auto m1_t =
+          matvec(weight(mixer1 + "mix_b"),
+                 matvec(weight(mixer1 + "mix_a"), tmsg1, 128), width);
+      for (int i = 0; i < width; ++i) {
+        texp[i] += we_t[i] * (weight(entry + "g_mix_base")[i] +
+                              weight(entry + "g_mix_pass")[i] +
+                              weight(entry + "g_mix_rem")[i]);
+        const float dk0 = weight(mixer + "delta_kappa")[i] +
+                          weight(mixer + "dkappa_pass")[i] +
+                          weight(mixer + "dkappa_rem")[i];
+        const float g0 = weight(mixer + "gamma")[i] +
+                         weight(mixer + "gamma_pass")[i] +
+                         weight(mixer + "gamma_rem")[i];
+        texp[i] += texp[i] * dk0 + m0_t[i] * g0;
+        const float dk1 = weight(mixer1 + "delta_kappa")[i] +
+                          weight(mixer1 + "dkappa_pass")[i] +
+                          weight(mixer1 + "dkappa_rem")[i];
+        const float g1 = weight(mixer1 + "gamma")[i] +
+                         weight(mixer1 + "gamma_pass")[i] +
+                         weight(mixer1 + "gamma_rem")[i];
+        texp[i] += texp[i] * dk1 + m1_t[i] * g1;
+      }
+      std::vector<float> trow(got.begin() + t * width,
+                              got.begin() + (t + 1) * width);
+      check(texp, trow);
+      float mixer_err = 0.0F;
+      float mixer_scale = 0.0F;
+      for (int i = 0; i < width; ++i) {
+        mixer_err = std::max(mixer_err, std::fabs(texp[i] - trow[i]));
+        mixer_scale = std::max(mixer_scale, std::fabs(texp[i]));
+      }
+      const float tight = n_rows <= 64 ? 2e-6F : 1e-5F;
+      if (mixer_err > tight * mixer_scale + 1e-9F) {
+        throw std::runtime_error(
+            "loop mixer FP16-pair error exceeded tight contract: " +
+            std::to_string(mixer_err) + " (scale " +
+            std::to_string(mixer_scale) + ", rows=" + std::to_string(n_rows) +
+            ")");
+      }
+    }
+  }
+  // Distinct token rows and a sentinel column check the grouped low-rank
+  // offsets and both slices of the stacked alpha/beta output across small and
+  // wide paths.
+  for (const int rows : {1, 5, 8, 9, 67, 129}) {
+    constexpr int pitch = 97;
+    auto batch = MakeValues(rows * kHidden, 557 + rows, 0.7F);
+    std::vector<float> expected_gates(rows * pitch, 0.125F);
+    const auto& l = adapter->layers[0];
+    HipBuffer<float> inputs(batch.size()), qkv(rows * l.qkv.out),
+        z(rows * l.z.out), gates(expected_gates.size()),
+        ranks(rows * q::LoopAdapter::kInputRanks);
+    CheckHip(hipMemset(qkv.get(), 0, qkv.bytes()), "clear loop QKV");
+    CheckHip(hipMemset(z.get(), 0, z.bytes()), "clear loop Z");
+    Upload(&inputs, batch);
+    Upload(&gates, expected_gates);
+    if (!q::LoopAddInputs({{l.qkv, qkv.get(), l.qkv.out},
+                           {l.z, z.get(), l.z.out},
+                           {l.alpha, gates.get(), pitch},
+                           {l.beta, gates.get() + 48, pitch}},
+                          inputs.get(), rows, ranks.get(), blas, nullptr,
+                          &error))
+      throw std::runtime_error(error);
+    for (int t = 0; t < rows; ++t) {
+      std::vector<float> row(batch.begin() + t * kHidden,
+                             batch.begin() + (t + 1) * kHidden);
+      for (int j = 0; j < 2; ++j) {
+        const std::string p =
+            std::string("core_steps.0.layer.linear_attn.in_proj_") +
+            (j == 0 ? "a." : "b.");
+        auto low = matvec(weight(p + "lora_a"), row, 16);
+        for (int r = 0; r < 16; ++r)
+          low[r] *= 2 * (1 + weight(p + "pass_delta")[r] +
+                         weight(p + "rem_delta")[r]);
+        const auto values = matvec(weight(p + "lora_b"), low, 48);
+        for (int h = 0; h < 48; ++h)
+          expected_gates[t * pitch + j * 48 + h] +=
+              values[(h % 16) * 3 + h / 16];
+      }
+    }
+    check(expected_gates, Download(&gates, expected_gates.size()));
+    // Also verify grouped shared_gate + shared_up and single LoopAdd router.
+    std::vector<float> exp_sg(rows * 640, -0.25F), exp_su(rows * 640, 0.5F);
+    HipBuffer<float> d_sg(exp_sg.size()), d_su(exp_su.size());
+    Upload(&d_sg, exp_sg);
+    Upload(&d_su, exp_su);
+    if (!q::LoopAddInputs(
+            {{l.shared_gate, d_sg.get(), 640}, {l.shared_up, d_su.get(), 640}},
+            inputs.get(), rows, ranks.get(), blas, nullptr, &error))
+      throw std::runtime_error(error);
+    for (int t = 0; t < rows; ++t) {
+      std::vector<float> row(batch.begin() + t * kHidden,
+                             batch.begin() + (t + 1) * kHidden);
+      for (int j = 0; j < 2; ++j) {
+        const std::string p =
+            std::string("core_steps.0.layer.mlp.shared_expert.") +
+            (j == 0 ? "gate_proj." : "up_proj.");
+        auto low = matvec(weight(p + "lora_a"), row, 16);
+        for (int r = 0; r < 16; ++r)
+          low[r] *= 2 * (1 + weight(p + "pass_delta")[r] +
+                         weight(p + "rem_delta")[r]);
+        const auto values = matvec(weight(p + "lora_b"), low, 640);
+        auto& dst = j == 0 ? exp_sg : exp_su;
+        for (int h = 0; h < 640; ++h)
+          dst[t * 640 + h] += values[h];
+      }
+    }
+    check(exp_sg, Download(&d_sg, exp_sg.size()));
+    check(exp_su, Download(&d_su, exp_su.size()));
+    if (rows <= 8) {
+      // Check fused LoopAddGatedSwigluQ8_1 against separate LoopAddInputs +
+      // Swiglu + qfn_mmq_quantize_q8_1.
+      std::vector<float> init_g = MakeValues(rows * 640, 910 + rows, 0.4F);
+      std::vector<float> init_u = MakeValues(rows * 640, 970 + rows, 0.4F);
+      HipBuffer<float> ref_g(init_g.size()), ref_u(init_u.size()),
+          fus_g(init_g.size()), fus_u(init_u.size());
+      const std::size_t q8_bytes = qfn_mmq_q8_1_bytes(rows, 640);
+      HipBuffer<std::uint8_t> ref_q8(q8_bytes), fus_q8(q8_bytes);
+      Upload(&ref_g, init_g);
+      Upload(&ref_u, init_u);
+      Upload(&fus_g, init_g);
+      Upload(&fus_u, init_u);
+      if (!q::LoopAddInputs({{l.shared_gate, ref_g.get(), 640},
+                             {l.shared_up, ref_u.get(), 640}},
+                            inputs.get(), rows, ranks.get(), blas, nullptr,
+                            &error))
+        throw std::runtime_error(error);
+      q::Swiglu(ref_g.get(), ref_u.get(), std::size_t(rows) * 640, nullptr);
+      if (qfn_mmq_quantize_q8_1(ref_g.get(), ref_q8.get(), rows, 640,
+                                nullptr) != 0)
+        throw std::runtime_error("reference swiglu q8_1 failed");
+      const int q8_cols =
+          static_cast<int>(qfn_mmq_q8_1_bytes(1, 640) / 36 * 32);
+      if (!q::LoopAddGatedSwigluQ8_1(l.shared_gate, l.shared_up, inputs.get(),
+                                     fus_g.get(), fus_u.get(), fus_q8.get(),
+                                     q8_cols, rows, ranks.get(), nullptr,
+                                     &error))
+        throw std::runtime_error(error);
+      CheckHip(hipDeviceSynchronize(), "fused swiglu q8 sync");
+      check(Download(&ref_g, init_g.size()), Download(&fus_g, init_g.size()));
+      std::vector<std::uint8_t> h_ref_q8(q8_bytes), h_fus_q8(q8_bytes);
+      CheckHip(hipMemcpy(h_ref_q8.data(), ref_q8.get(), q8_bytes,
+                         hipMemcpyDeviceToHost),
+               "ref q8 download");
+      CheckHip(hipMemcpy(h_fus_q8.data(), fus_q8.get(), q8_bytes,
+                         hipMemcpyDeviceToHost),
+               "fused q8 download");
+      if (h_ref_q8 != h_fus_q8)
+        throw std::runtime_error(
+            "LoopAddGatedSwigluQ8_1 Q8_1 bytes differ from reference");
+    } else {
+      // Check fused LoopAddGatedSwigluHalf against separate LoopAddInputs +
+      // SwigluHalf.
+      std::vector<float> init_g = MakeValues(rows * 640, 1010 + rows, 0.4F);
+      std::vector<float> init_u = MakeValues(rows * 640, 1070 + rows, 0.4F);
+      HipBuffer<float> ref_g(init_g.size()), ref_u(init_u.size()),
+          fus_g(init_g.size()), fus_u(init_u.size());
+      HipBuffer<__half> ref_h(init_g.size()), fus_h(init_g.size());
+      Upload(&ref_g, init_g);
+      Upload(&ref_u, init_u);
+      Upload(&fus_g, init_g);
+      Upload(&fus_u, init_u);
+      if (!q::LoopAddInputs({{l.shared_gate, ref_g.get(), 640},
+                             {l.shared_up, ref_u.get(), 640}},
+                            inputs.get(), rows, ranks.get(), blas, nullptr,
+                            &error))
+        throw std::runtime_error(error);
+      q::SwigluHalf(ref_g.get(), ref_u.get(), ref_h.get(),
+                    std::size_t(rows) * 640, nullptr);
+      if (!q::LoopAddGatedSwigluHalf(l.shared_gate, l.shared_up, inputs.get(),
+                                     fus_g.get(), fus_u.get(), fus_h.get(),
+                                     rows, ranks.get(), nullptr, &error))
+        throw std::runtime_error(error);
+      CheckHip(hipDeviceSynchronize(), "fused swiglu half sync");
+      std::vector<__half> h_ref(init_g.size()), h_fus(init_g.size());
+      CheckHip(hipMemcpy(h_ref.data(), ref_h.get(), ref_h.bytes(),
+                         hipMemcpyDeviceToHost),
+               "ref half download");
+      CheckHip(hipMemcpy(h_fus.data(), fus_h.get(), fus_h.bytes(),
+                         hipMemcpyDeviceToHost),
+               "fus half download");
+      for (std::size_t i = 0; i < init_g.size(); ++i) {
+        std::uint16_t a = 0, b = 0;
+        std::memcpy(&a, &h_ref[i], 2);
+        std::memcpy(&b, &h_fus[i], 2);
+        if (a != b) {
+          const float fa = __half2float(h_ref[i]);
+          const float fb = __half2float(h_fus[i]);
+          const int diff = std::abs(int(a) - int(b));
+          if (diff > 1 && std::abs(fa - fb) > 1e-5F)
+            throw std::runtime_error(
+                "LoopAddGatedSwigluHalf differs by > 1 FP16 ULP: " +
+                std::to_string(std::abs(fa - fb)));
+        }
+      }
+    }
+  }
+  // Check DenseF16Gemm with fused LoraEpilogue against separate DenseF16Gemm +
+  // LoopUpAdd (covering both BM=128/BN=64 and BM=256/BN=128 paths).
+  {
+    const auto& l = adapter->layers[0];
+    constexpr std::uint32_t kM = 2560;
+    constexpr std::uint32_t kK = 640;
+    std::vector<std::uint8_t> w_q8(std::size_t(kM) * (kK / 32) * 34);
+    for (std::size_t r = 0; r < kM; ++r) {
+      for (std::size_t b = 0; b < kK / 32; ++b) {
+        auto* blk = w_q8.data() + (r * (kK / 32) + b) * 34;
+        const __half d = __float2half_rn(0.01F * (1.0F + float((r + b) % 7)));
+        std::memcpy(blk, &d, 2);
+        for (int j = 0; j < 32; ++j)
+          blk[2 + j] = static_cast<std::uint8_t>(
+              static_cast<std::int8_t>(((r * 13 + b * 7 + j * 5) % 127) - 63));
+      }
+    }
+    HipBuffer<std::uint8_t> d_w(w_q8.size());
+    CheckHip(
+        hipMemcpy(d_w.get(), w_q8.data(), d_w.bytes(), hipMemcpyHostToDevice),
+        "upload q8 w");
+    for (const int rows : {67, 129}) {
+      auto x_f = MakeValues(std::size_t(rows) * kK, 2000 + rows, 0.3F);
+      std::vector<__half> x_h(x_f.size());
+      for (std::size_t i = 0; i < x_f.size(); ++i)
+        x_h[i] = __float2half_rn(x_f[i]);
+      HipBuffer<__half> d_xh(x_h.size());
+      CheckHip(hipMemcpy(d_xh.get(), x_h.data(), d_xh.bytes(),
+                         hipMemcpyHostToDevice),
+               "upload xh");
+      HipBuffer<float> d_low(rows * 16), d_ref(rows * kM), d_fus(rows * kM);
+      if (!q::LoopDownHalf(l.shared_down, 1, d_xh.get(), 0, rows, d_low.get(),
+                           nullptr, &error))
+        throw std::runtime_error(error);
+      if (!q::DenseF16Gemm(d_w.get(), d_xh.get(), d_ref.get(), rows, kM, kK,
+                           nullptr) ||
+          !q::LoopUpAdd(l.shared_down, d_low.get(), d_ref.get(), rows, kM,
+                        nullptr, &error))
+        throw std::runtime_error("ref DenseF16Gemm+LoopUpAdd failed");
+      q::LoraEpilogue lora{};
+      lora.count = 1;
+      lora.seg[0] = {l.shared_down.b, d_low.get(), kM};
+      if (!q::DenseF16Gemm(d_w.get(), d_xh.get(), d_fus.get(), rows, kM, kK,
+                           nullptr, 0, lora))
+        throw std::runtime_error("fused DenseF16Gemm(lora) failed");
+      CheckHip(hipDeviceSynchronize(), "fused lora gemm sync");
+      check(Download(&d_ref, rows * kM), Download(&d_fus, rows * kM),
+            "DenseF16Gemm(lora)");
+    }
+  }
+  // Check RmsNormF16Q8Tiled against HcCombineF16 with zero block_out (exact).
+  {
+    constexpr std::uint32_t rows = 67;
+    const auto h_res = MakeValues(std::size_t(rows) * width, 3001, 0.8F);
+    const auto h_gamma = MakeValues(width, 3002, 0.6F);
+    const auto h_inject_w = MakeValues(kStreams * width, 3003, 0.02F);
+    const std::uint32_t parts = q::HcInjectPartsVec4(kHidden);
+    const std::size_t q8_bytes = q::Q8TiledBytes(rows, width);
+    HipBuffer<float> d_res(h_res.size()), d_zero_blk(rows * kHidden),
+        d_zero_inj(rows * kStreams * parts), d_gamma(h_gamma.size()),
+        d_inj_w(h_inject_w.size()), d_defer(rows * kStreams),
+        d_ref_inj(rows * kStreams * parts), d_fus_inj(rows * kStreams * parts);
+    HipBuffer<__half> d_ref_xn(rows * width), d_fus_xn(rows * width);
+    HipBuffer<std::uint8_t> d_ref_q8(q8_bytes), d_fus_q8(q8_bytes);
+    Upload(&d_res, h_res);
+    Upload(&d_gamma, h_gamma);
+    Upload(&d_inj_w, h_inject_w);
+    CheckHip(hipMemset(d_zero_blk.get(), 0, d_zero_blk.bytes()), "zero blk");
+    CheckHip(hipMemset(d_zero_inj.get(), 0, d_zero_inj.bytes()), "zero inj");
+    CheckHip(hipMemset(d_ref_q8.get(), 0x5A, q8_bytes), "poison ref q8");
+    CheckHip(hipMemset(d_fus_q8.get(), 0x5A, q8_bytes), "poison fus q8");
+    constexpr float kTestEps = 1e-6F;
+    if (!q::HcCombineF16(d_res.get(), d_zero_blk.get(), d_zero_inj.get(), parts,
+                         d_gamma.get(), d_ref_xn.get(), d_ref_q8.get(), rows,
+                         kHidden, kStreams, kTestEps, nullptr, d_defer.get(),
+                         d_ref_inj.get(), d_inj_w.get()))
+      throw std::runtime_error("ref HcCombineF16 failed");
+    if (!q::RmsNormF16Q8Tiled(d_res.get(), d_gamma.get(), d_fus_xn.get(),
+                              d_fus_q8.get(), rows, kHidden, kStreams, kTestEps,
+                              nullptr, d_fus_inj.get(), d_inj_w.get()))
+      throw std::runtime_error("RmsNormF16Q8Tiled failed");
+    CheckHip(hipDeviceSynchronize(), "RmsNormF16Q8Tiled sync");
+    if (Bytes(&d_ref_xn) != Bytes(&d_fus_xn) ||
+        Bytes(&d_ref_q8) != Bytes(&d_fus_q8) ||
+        Bytes(&d_ref_inj) != Bytes(&d_fus_inj))
+      throw std::runtime_error("RmsNormF16Q8Tiled differs from HcCombineF16");
+  }
+  std::cout << "T=2 workspace, mixer, core and coda LoRA match independent "
+               "FP32 reference\n";
+}
+
 }  // namespace
 
 void CheckBatchedReadyQ8(std::uint32_t rows, bool inject, float scale) {
@@ -626,8 +1098,12 @@ void CheckBatchedReadyQ8(std::uint32_t rows, bool inject, float scale) {
   exact(ref_q8, out_q8, q8_bytes, true);
 }
 
-int main() {
+int main(int argc, char** argv) {
   try {
+    if (argc == 3 && std::string_view(argv[1]) == "--loop-adapter") {
+      CheckLoopAdapter(argv[2]);
+      return 0;
+    }
     for (std::uint32_t n = 1; n <= 8; ++n) {
       CheckFusedDecodeMixer(n, true);
     }

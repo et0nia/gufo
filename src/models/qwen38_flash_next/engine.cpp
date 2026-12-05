@@ -198,6 +198,9 @@ std::shared_ptr<Model> Model::Load(
   if (!m->device_) {
     return nullptr;
   }
+  if (!options.loop_adapter_path.empty() &&
+      !m->device_->EnableLoop(options.loop_adapter_path, error_msg))
+    return nullptr;
   if (m->mtp_weights_ && m->device_->output().format_state != nullptr) {
     // Draft tables copy head rows, which only a GGUF matrix addresses.
     ext::qwen::flash_next::Tensor head;
@@ -264,8 +267,17 @@ std::shared_ptr<Model> Model::Load(
   exec.max_speculative = exec.max_logit_rows;
   exec.max_context = options.max_context;
   exec.stages = m->stages_.get();
-  if (m->dflash_)
+  if (m->dflash_) {
     exec.dflash2_layers = Dflash2::TargetLayers();
+    if (m->device_->loop()) {
+      // The drafter was trained on the physical layers. Use the first pass
+      // through the core and skip its repeat to reach the two coda taps.
+      using Loop = rocm::LoopAdapter;
+      for (auto& layer : exec.dflash2_layers)
+        if (layer >= Loop::kCoreEnd)
+          layer += Loop::kCoreEnd - Loop::kCoreBegin;
+    }
+  }
   m->executor_ =
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
   if (!m->executor_) {
@@ -414,7 +426,11 @@ std::string Model::DraftIdentity() const {
 }
 
 const Config& Model::config() const noexcept {
-  return weights_->config;
+  return device_->config();
+}
+
+std::string Model::LoopIdentity() const {
+  return device_->loop() ? device_->loop()->identity : std::string{};
 }
 
 std::size_t Model::ResidentBytes() const noexcept {
@@ -482,7 +498,8 @@ Session::Session(std::shared_ptr<Model> model,
     : model_(std::move(model)),
       session_(std::move(session)),
       draft_length_(model_->options_.max_draft_tokens,
-                    model_->DecodeConcurrency()),
+                    model_->DecodeConcurrency(),
+                    !model_->options_.loop_adapter_path.empty()),
       draft_vocab_(speculative::kDraftVocabExtraRows -
                    model_->draft_specials_) {
   logits_.resize(model_->VocabSize());

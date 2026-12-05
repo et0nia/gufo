@@ -195,6 +195,8 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
     std::cerr << "Unsupported Flash-Next chat template: " << error << '\n';
     return nullptr;
   }
+  const auto* loop =
+      ext::FindOption<std::string>(opt.provider_options, "--loop-adapter");
   auto model = models::qwen38_flash_next::Model::Load(
       opt.model_path,
       {.max_context = kDefaultContext,
@@ -203,7 +205,8 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
        .dflash_model_path =
            opt.speculative_backend == "dflash2" ? opt.dflash_model_path : "",
        .max_draft_tokens = opt.draft_tokens,
-       .vision_model_path = opt.vision_model_path},
+       .vision_model_path = opt.vision_model_path,
+       .loop_adapter_path = loop ? *loop : std::string{}},
       &error);
   PrintModelLoadTime(load_start, model != nullptr);
   if (!model)
@@ -335,6 +338,8 @@ int RunQwen38FlashNextBenchmarkImpl(
     return 1;
   }
 
+  const auto* loop =
+      ext::FindOption<std::string>(options.provider_options, "--loop-adapter");
   std::string error;
   auto model = qfn::Model::Load(
       options.model_path,
@@ -344,6 +349,7 @@ int RunQwen38FlashNextBenchmarkImpl(
           .dflash_model_path = dflash ? options.dflash_model_path : "",
           .max_draft_tokens = std::max<std::uint32_t>(1, options.draft_tokens),
           .rope_scaling = rope_scaling,
+          .loop_adapter_path = loop ? *loop : std::string{},
       },
       &error);
   if (model == nullptr) {
